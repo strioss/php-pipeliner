@@ -1,6 +1,6 @@
 # php-pipeliner
 
-Минимальный конвейер долгих PHP-задач на PHP 8.4 и Redis Streams, без Composer и сторонних PHP-библиотек.
+Минимальный конвейер долгих PHP-задач на PHP 8.3 или новее и Redis Streams, без Composer и сторонних PHP-библиотек.
 
 ## Структура задач
 
@@ -94,7 +94,7 @@ $runId = pipeliner()->dispatcher()->dispatchFile(
 
 ## Worker
 
-Worker — отдельный долгоживущий PHP-процесс. Он читает Redis Stream, выполняет одну джобу за раз и запускает каждый таск в отдельном дочернем PHP-процессе:
+Worker — отдельный долгоживущий PHP-процесс. Он читает Redis Stream, выполняет одну джобу за раз, запускает каждый таск в отдельном дочернем PHP-процессе и отслеживает запросы отмены:
 
 ```bash
 php bin/pipeliner.php worker
@@ -155,7 +155,7 @@ use function Pipeliner\pipeliner;
 $status = pipeliner()->monitor()->job('getsite.job');
 
 $status->jobName;      // getsite.job
-$status->state;        // free, queued, running, blocked или stale
+$status->state;        // free, queued, running, cancelling, blocked или stale
 $status->activeRunId;  // string|null
 $status->waitingRuns;  // количество явно отложенных запусков
 $status->activeRun;    // RunStatus|null
@@ -178,8 +178,9 @@ $status->activeRun;    // RunStatus|null
 | `free` | Джоба не зарезервирована, её можно запускать через обычный `dispatch()` |
 | `queued` | Запуск записан в Redis и ожидает свободного worker |
 | `running` | Worker выполняет один из тасков |
+| `cancelling` | Отмена запрошена; worker завершает текущий процесс таска |
 | `blocked` | Таск завершился ошибкой; резервирование намеренно сохранено |
-| `stale` | Для `queued` или `running` слишком давно не обновлялись `heartbeat_at` и `updated_at` |
+| `stale` | Для `queued`, `running` или `cancelling` слишком давно не обновлялись `heartbeat_at` и `updated_at` |
 
 Проверка «свободна или занята»:
 
@@ -246,7 +247,9 @@ $run->toArray();       // data + effective_status
 | `updated_at` | Время последнего обновления состояния |
 | `finished_at` | Время завершения или пустая строка |
 | `error` | Класс и текст последней ошибки |
-| `resolution` | Результат разрешения: например `completed`, `retry` или `skipped` |
+| `resolution` | Результат разрешения: например `completed`, `cancelled`, `retry` или `skipped` |
+| `cancel_requested_at` | Время запроса отмены или пустая строка |
+| `cancel_reason` | Необязательная причина отмены длиной до 1000 байт |
 | `queue_message_id` | Внутренний идентификатор сообщения Redis Stream |
 | `definition` | JSON-снимок джобы на момент постановки в очередь |
 
@@ -259,8 +262,10 @@ $run->toArray();       // data + effective_status
 | `waiting` | Повторный запуск явно поставлен после текущего экземпляра |
 | `queued` | Запуск готов и ожидает worker |
 | `running` | Выполняется |
+| `cancelling` | Запрос принят, но worker ещё завершает текущий процесс таска |
 | `blocked` | Остановлен после ошибки и сохраняет резервирование джобы |
 | `completed` | Все таски успешно завершены |
+| `cancelled` | Запуск остановлен по явному запросу; это конечное состояние |
 | `failed` | Заблокированный или stale-запуск был явно пропущен |
 
 `effectiveStatus` обычно совпадает с `status`, но может вернуть `stale`. Это вычисляемое состояние: Redis-поле `status` при такой проверке не перезаписывается.
@@ -271,7 +276,7 @@ $run->toArray();       // data + effective_status
 $context->progress(50, 'Обработана половина записей');
 ```
 
-Сам worker независимо обновляет heartbeat с интервалом `PIPELINER_HEARTBEAT_SECONDS`. Запуск считается `stale`, если последнее обновление старше `PIPELINER_STALE_AFTER_SECONDS`. Система только показывает `stale`, но не снимает резервирование автоматически.
+Сам worker независимо обновляет heartbeat с интервалом `PIPELINER_HEARTBEAT_SECONDS`. Запуск в состояниях `queued`, `running` или `cancelling` считается `stale`, если последнее обновление старше `PIPELINER_STALE_AFTER_SECONDS`. Система только показывает `stale`, но не снимает резервирование автоматически.
 
 ### Мониторинг из админки
 
@@ -316,6 +321,55 @@ php bin/pipeliner.php run-status <run-id>
 
 Если имя джобы, формат `run_id` или сам запуск некорректны, PHP API выбрасывает `Pipeliner\Exception\PipelinerException`. Ошибки соединения с Redis также выбрасываются как исключения и должны обрабатываться HTTP-слоем сайта.
 
+### Остановка и отмена джобы
+
+Отмена из PHP-скрипта, например обработчика кнопки в админке:
+
+```php
+use function Pipeliner\pipeliner;
+
+$result = pipeliner()->cancellation()->cancelJob(
+    'getsite.job',
+    'Остановлено администратором',
+);
+
+$result->runId; // отменяемый run_id
+$result->status; // cancelling или cancelled
+```
+
+Если известен точный идентификатор запуска, можно исключить отмену более нового экземпляра той же джобы:
+
+```php
+$result = pipeliner()->cancellation()->cancelRun($runId, 'Запрос пользователя');
+```
+
+CLI-команды выполняют те же операции и печатают JSON:
+
+```bash
+php bin/pipeliner.php cancel getsite.job "Остановлено администратором"
+php bin/pipeliner.php cancel-run <run-id> "Запрос пользователя"
+```
+
+Поведение зависит от текущего состояния:
+
+- `queued` отменяется сразу, получает конечный статус `cancelled`, после чего активируется явно отложенный повтор или джоба становится `free`;
+- `running` атомарно переходит в `cancelling`; вызов сразу возвращает управление, а worker завершает дочерний процесс таска и затем выставляет `cancelled`;
+- повторный запрос для уже `cancelling` безопасен и не создаёт дополнительных запусков;
+- `blocked`, `waiting`, завершённый или уже не активный запуск этой командой не отменяется. Для `blocked`/`stale` остаются явные `blocked:retry` и `blocked:skip`.
+
+Пока состояние равно `cancelling`, имя джобы остаётся зарезервированным. Обычный `dispatch()` по-прежнему вернёт `JobAlreadyActiveException`; новый экземпляр не начнётся одновременно с останавливаемым процессом. Веб-обработчик после запроса отмены может опрашивать `monitor()->run($runId)`, пока `effectiveStatus` не станет `cancelled`.
+
+Таск может заметить запрос и самостоятельно корректно закрыть файлы, транзакции или запущенные им процессы:
+
+```php
+$context->cancellationRequested();
+$context->throwIfCancellationRequested();
+```
+
+Worker опрашивает запрос с интервалом `PIPELINER_CANCEL_POLL_MS`. После обнаружения он ждёт `PIPELINER_CANCEL_GRACE_SECONDS`, позволяя таску выйти самостоятельно, затем отправляет дочернему PHP-процессу сигнал завершения, а при необходимости — принудительный сигнал. Отмена останавливает процесс Pipeliner, но не откатывает уже выполненные изменения в файлах, БД или внешних сервисах. Если таск самостоятельно запускает другие процессы, он должен завершать их при проверке `cancellationRequested()`; иначе они могут пережить родительский PHP-процесс.
+
+Если worker аварийно завершился после принятия запроса, состояние `cancelling` со временем станет эффективным `stale`. Резервирование намеренно сохраняется до ручного `blocked:retry` или `blocked:skip`.
+
 ### Заблокированные и stale-запуски
 
 При ошибке или потере heartbeat джоба остаётся зарезервированной. Решение принимается вручную:
@@ -342,6 +396,8 @@ PIPELINER_REDIS_TLS=0
 PIPELINER_REDIS_PREFIX=pipeliner
 PIPELINER_JOBS_DIRECTORY=/srv/my-site/long-processes
 PIPELINER_STALE_AFTER_SECONDS=60
+PIPELINER_CANCEL_POLL_MS=500
+PIPELINER_CANCEL_GRACE_SECONDS=3
 ```
 
 ### Подключение Redis через Unix socket
@@ -379,30 +435,25 @@ unixsocketperm 770
 
 Ниже приведён пример установки в `/opt/php-pipeliner` с отдельным системным пользователем `pipeliner` и запуском worker через `systemd`.
 
-### 1. Установка PHP 8.4
+### 1. Установка PHP 8.3
 
-Стандартный метапакет `php-cli` в Ubuntu 24.04 устанавливает PHP 8.3, а Pipeliner рассчитан на PHP 8.4. Поэтому нужен заранее подготовленный PHP 8.4 или отдельный источник пакетов.
-
-Один из распространённых вариантов — PPA Ondřej Surý. Это сторонний репозиторий, поэтому перед использованием необходимо принять его модель доверия и правила обновления:
+Pipeliner требует PHP 8.3 или новее. В официальных репозиториях Ubuntu 24.04 доступен пакет `php8.3-cli`, поэтому подключать сторонний PPA не требуется:
 
 ```bash
 sudo apt update
-sudo apt install -y software-properties-common ca-certificates
-sudo add-apt-repository ppa:ondrej/php
-sudo apt update
-sudo apt install -y php8.4-cli
+sudo apt install -y php8.3-cli
 ```
 
 Проверка:
 
 ```bash
-/usr/bin/php8.4 -v
-/usr/bin/php8.4 -r 'var_export(function_exists("proc_open")); echo PHP_EOL;'
+/usr/bin/php8.3 -v
+/usr/bin/php8.3 -r 'var_export(function_exists("proc_open")); echo PHP_EOL;'
 ```
 
-Ожидается PHP `8.4.x` и `true` для `proc_open()`.
+Ожидается PHP `8.3.x` или новее и `true` для `proc_open()`.
 
-Если политика сервера запрещает сторонние PPA, PHP 8.4 следует установить из доверенного внутреннего репозитория, собственного пакета или подготовленного образа. Не следует заменять требуемую версию системным PHP 8.3 без отдельной проверки совместимости проекта.
+Если на сервере установлено несколько версий PHP, в командах и unit-файлах следует явно указывать бинарный файл PHP 8.3 или более новой совместимой версии.
 
 ### 2. Установка Redis
 
@@ -508,6 +559,8 @@ PIPELINER_REDIS_PREFIX=my_site_pipeliner
 PIPELINER_JOBS_DIRECTORY=/srv/my-site/long-processes
 PIPELINER_HEARTBEAT_SECONDS=10
 PIPELINER_STALE_AFTER_SECONDS=60
+PIPELINER_CANCEL_POLL_MS=500
+PIPELINER_CANCEL_GRACE_SECONDS=3
 ```
 
 Пример подключения через Unix socket:
@@ -518,6 +571,8 @@ PIPELINER_REDIS_PREFIX=my_site_pipeliner
 PIPELINER_JOBS_DIRECTORY=/srv/my-site/long-processes
 PIPELINER_HEARTBEAT_SECONDS=10
 PIPELINER_STALE_AFTER_SECONDS=60
+PIPELINER_CANCEL_POLL_MS=500
+PIPELINER_CANCEL_GRACE_SECONDS=3
 ```
 
 Для socket-подключения настройте путь и `unixsocketperm 770` в Redis, затем добавьте worker в группу Redis:
@@ -554,7 +609,7 @@ User=pipeliner
 Group=pipeliner
 WorkingDirectory=/opt/php-pipeliner
 EnvironmentFile=/etc/php-pipeliner/worker.env
-ExecStart=/usr/bin/php8.4 /opt/php-pipeliner/bin/pipeliner.php worker
+ExecStart=/usr/bin/php8.3 /opt/php-pipeliner/bin/pipeliner.php worker
 
 Restart=on-failure
 RestartSec=5
@@ -642,7 +697,7 @@ sudo -u pipeliner bash -c '
 set -a
 . /etc/php-pipeliner/worker.env
 set +a
-exec /usr/bin/php8.4 /opt/php-pipeliner/bin/pipeliner.php run-status <run-id>
+exec /usr/bin/php8.3 /opt/php-pipeliner/bin/pipeliner.php run-status <run-id>
 '
 ```
 
@@ -653,7 +708,7 @@ sudo -u pipeliner bash -c '
 set -a
 . /etc/php-pipeliner/worker.env
 set +a
-exec /usr/bin/php8.4 /opt/php-pipeliner/bin/pipeliner.php blocked:retry <run-id>
+exec /usr/bin/php8.3 /opt/php-pipeliner/bin/pipeliner.php blocked:retry <run-id>
 '
 ```
 
@@ -664,7 +719,7 @@ sudo -u pipeliner bash -c '
 set -a
 . /etc/php-pipeliner/worker.env
 set +a
-exec /usr/bin/php8.4 /opt/php-pipeliner/bin/pipeliner.php blocked:skip <run-id>
+exec /usr/bin/php8.3 /opt/php-pipeliner/bin/pipeliner.php blocked:skip <run-id>
 '
 ```
 
@@ -683,7 +738,7 @@ sudo systemctl status php-pipeliner.service
 - результат `systemctl is-active php-pipeliner.service`;
 - рост `NRestarts`;
 - записи уровня error в journal;
-- джобы в состояниях `blocked` и `stale`;
+- джобы в состояниях `blocked` и `stale`, а также долго не завершающиеся `cancelling`;
 - свободное место в `/opt/php-pipeliner/var` и Redis;
 - доступность Redis через `redis-cli ping` или `redis-cli -s <socket> ping`.
 
@@ -703,12 +758,12 @@ sudo systemctl restart php-pipeliner.service
 
 ```bash
 cd /opt/php-pipeliner
-/usr/bin/php8.4 -d zend.assertions=1 -d assert.exception=1 tests/run.php
+/usr/bin/php8.3 -d zend.assertions=1 -d assert.exception=1 tests/run.php
 ```
 
 Затем проверить состояние активных джоб и только после этого перезапускать worker.
 
-Справочные материалы: [пакет PHP CLI в Ubuntu 24.04](https://packages.ubuntu.com/noble/php-cli), [PPA PHP](https://launchpad.net/~ondrej/+archive/ubuntu/php), [установка Redis на Ubuntu/Debian](https://redis.io/docs/latest/operate/oss_and_stack/install/archive/install-redis/install-redis-on-linux/), [управление systemd unit-файлами в Ubuntu](https://documentation.ubuntu.com/server/explanation/software/changing-package-files/), [journalctl](https://www.freedesktop.org/software/systemd/man/latest/journalctl.html).
+Справочные материалы: [пакет PHP CLI в Ubuntu 24.04](https://packages.ubuntu.com/noble/php-cli), [установка Redis на Ubuntu/Debian](https://redis.io/docs/latest/operate/oss_and_stack/install/archive/install-redis/install-redis-on-linux/), [управление systemd unit-файлами в Ubuntu](https://documentation.ubuntu.com/server/explanation/software/changing-package-files/), [journalctl](https://www.freedesktop.org/software/systemd/man/latest/journalctl.html).
 
 ## Тесты
 

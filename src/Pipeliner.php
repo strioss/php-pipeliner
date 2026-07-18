@@ -7,6 +7,8 @@ namespace Pipeliner\Exception {
 
     final class RedisException extends PipelinerException {}
 
+    final class TaskCancelledException extends PipelinerException {}
+
     final class JobAlreadyActiveException extends PipelinerException
     {
         /** Создаёт ошибку повторного запуска и сохраняет сведения об уже активном экземпляре. */
@@ -393,25 +395,34 @@ namespace Pipeliner\Redis {
             return match ($name) {
                 'dispatch' => <<<'LUA'
 local active=redis.call('GET',KEYS[1]); if active then return {0,active} end
-redis.call('SET',KEYS[1],ARGV[1]); redis.call('HSET',KEYS[2],'id',ARGV[1],'job',ARGV[2],'status','queued','definition',ARGV[3],'created_at',ARGV[4],'updated_at',ARGV[4],'task_count',ARGV[5],'current_task','','current_task_id','','current_task_index','-1','task_progress','0','progress_message','','worker_id','','heartbeat_at','0','started_at','','finished_at','','error','','resolution','')
+redis.call('SET',KEYS[1],ARGV[1]); redis.call('HSET',KEYS[2],'id',ARGV[1],'job',ARGV[2],'status','queued','definition',ARGV[3],'created_at',ARGV[4],'updated_at',ARGV[4],'task_count',ARGV[5],'current_task','','current_task_id','','current_task_index','-1','task_progress','0','progress_message','','worker_id','','heartbeat_at','0','started_at','','finished_at','','error','','resolution','','cancel_requested_at','','cancel_reason','')
 redis.call('ZADD',KEYS[3],ARGV[4],ARGV[1]); local m=redis.call('XADD',KEYS[4],'*','run_id',ARGV[1],'job',ARGV[2]); redis.call('HSET',KEYS[2],'queue_message_id',m); redis.call('XADD',KEYS[5],'*','type','queued','at',ARGV[4]); return {1,ARGV[1]}
 LUA,
                 'enqueue' => <<<'LUA'
-redis.call('HSET',KEYS[3],'id',ARGV[1],'job',ARGV[2],'definition',ARGV[3],'created_at',ARGV[4],'updated_at',ARGV[4],'task_count',ARGV[5],'current_task','','current_task_id','','current_task_index','-1','task_progress','0','progress_message','','worker_id','','heartbeat_at','0','started_at','','finished_at','','error','','resolution',''); redis.call('ZADD',KEYS[4],ARGV[4],ARGV[1]); local active=redis.call('GET',KEYS[1])
+redis.call('HSET',KEYS[3],'id',ARGV[1],'job',ARGV[2],'definition',ARGV[3],'created_at',ARGV[4],'updated_at',ARGV[4],'task_count',ARGV[5],'current_task','','current_task_id','','current_task_index','-1','task_progress','0','progress_message','','worker_id','','heartbeat_at','0','started_at','','finished_at','','error','','resolution','','cancel_requested_at','','cancel_reason',''); redis.call('ZADD',KEYS[4],ARGV[4],ARGV[1]); local active=redis.call('GET',KEYS[1])
 if active then redis.call('HSET',KEYS[3],'status','waiting'); redis.call('RPUSH',KEYS[2],ARGV[1]); redis.call('XADD',KEYS[6],'*','type','waiting','at',ARGV[4]); return {1,'waiting',active} end
 redis.call('SET',KEYS[1],ARGV[1]); redis.call('HSET',KEYS[3],'status','queued'); local m=redis.call('XADD',KEYS[5],'*','run_id',ARGV[1],'job',ARGV[2]); redis.call('HSET',KEYS[3],'queue_message_id',m); redis.call('XADD',KEYS[6],'*','type','queued','at',ARGV[4]); return {1,'queued',''}
 LUA,
                 'finish' => <<<'LUA'
-local active=redis.call('GET',KEYS[1]); if active~=ARGV[2] then return {0,active or ''} end; local old=redis.call('HGET',KEYS[3],'queue_message_id'); if old then redis.call('XACK',KEYS[4],ARGV[7],old) end
-redis.call('HSET',KEYS[3],'status',ARGV[5],'resolution',ARGV[6],'updated_at',ARGV[4],'finished_at',ARGV[4],'heartbeat_at',ARGV[4],'task_progress','100'); redis.call('XADD',KEYS[5],'*','type',ARGV[5],'at',ARGV[4],'resolution',ARGV[6]); local next=redis.call('LPOP',KEYS[2]); if not next then redis.call('DEL',KEYS[1]); return {1,''} end
+local active=redis.call('GET',KEYS[1]); if active~=ARGV[2] then return {0,active or ''} end; local status=redis.call('HGET',KEYS[3],'status'); if status=='cancelling' and ARGV[5]~='cancelled' then return {0,'cancelling'} end; local old=redis.call('HGET',KEYS[3],'queue_message_id'); if old then redis.call('XACK',KEYS[4],ARGV[7],old) end
+local progress=redis.call('HGET',KEYS[3],'task_progress') or '0'; if ARGV[5]=='completed' then progress='100' end; redis.call('HSET',KEYS[3],'status',ARGV[5],'resolution',ARGV[6],'updated_at',ARGV[4],'finished_at',ARGV[4],'heartbeat_at',ARGV[4],'task_progress',progress); redis.call('XADD',KEYS[5],'*','type',ARGV[5],'at',ARGV[4],'resolution',ARGV[6]); local next=redis.call('LPOP',KEYS[2]); if not next then redis.call('DEL',KEYS[1]); return {1,''} end
 redis.call('SET',KEYS[1],next); local h=ARGV[1]..':run:'..next; local e=h..':events'; redis.call('HSET',h,'status','queued','updated_at',ARGV[4]); local m=redis.call('XADD',KEYS[4],'*','run_id',next,'job',ARGV[3]); redis.call('HSET',h,'queue_message_id',m); redis.call('XADD',e,'*','type','queued','at',ARGV[4]); return {1,next}
 LUA,
+                'start' => <<<'LUA'
+local active=redis.call('GET',KEYS[1]); if active~=ARGV[1] then return {0,'not-active'} end; local status=redis.call('HGET',KEYS[2],'status'); local requested=redis.call('HGET',KEYS[2],'cancel_requested_at'); if status=='cancelling' or (requested and requested~='') then return {0,'cancelling'} end; if status~='queued' then return {0,status or 'missing'} end
+redis.call('HSET',KEYS[2],'status','running','worker_id',ARGV[3],'started_at',ARGV[2],'updated_at',ARGV[2],'heartbeat_at',ARGV[2]); redis.call('XADD',KEYS[3],'*','type','started','at',ARGV[2],'worker_id',ARGV[3]); return {1,'running'}
+LUA,
                 'block' => <<<'LUA'
-local active=redis.call('GET',KEYS[1]); if active~=ARGV[1] then return {0,active or ''} end; redis.call('HSET',KEYS[2],'status','blocked','error',ARGV[3],'updated_at',ARGV[2],'heartbeat_at',ARGV[2]); redis.call('XADD',KEYS[3],'*','type','blocked','at',ARGV[2],'error',ARGV[3]); return {1,ARGV[1]}
+local active=redis.call('GET',KEYS[1]); if active~=ARGV[1] then return {0,active or ''} end; local status=redis.call('HGET',KEYS[2],'status'); if status=='cancelling' then return {0,'cancelling'} end; redis.call('HSET',KEYS[2],'status','blocked','error',ARGV[3],'updated_at',ARGV[2],'heartbeat_at',ARGV[2]); redis.call('XADD',KEYS[3],'*','type','blocked','at',ARGV[2],'error',ARGV[3]); return {1,ARGV[1]}
+LUA,
+                'cancel' => <<<'LUA'
+local active=redis.call('GET',KEYS[1]); if active~=ARGV[2] then return {0,'not-active'} end; local status=redis.call('HGET',KEYS[3],'status'); if status=='cancelling' then return {1,'cancelling'} end; if status=='running' then redis.call('HSET',KEYS[3],'status','cancelling','cancel_requested_at',ARGV[4],'cancel_reason',ARGV[5],'updated_at',ARGV[4]); redis.call('XADD',KEYS[5],'*','type','cancellation_requested','at',ARGV[4],'reason',ARGV[5]); return {1,'cancelling'} end; if status~='queued' then return {0,status or 'missing'} end
+redis.call('HSET',KEYS[3],'status','cancelled','resolution','cancelled','cancel_requested_at',ARGV[4],'cancel_reason',ARGV[5],'updated_at',ARGV[4],'finished_at',ARGV[4],'heartbeat_at',ARGV[4]); redis.call('XADD',KEYS[5],'*','type','cancellation_requested','at',ARGV[4],'reason',ARGV[5]); redis.call('XADD',KEYS[5],'*','type','cancelled','at',ARGV[4],'resolution','cancelled'); local old=redis.call('HGET',KEYS[3],'queue_message_id'); if old then redis.pcall('XACK',KEYS[4],ARGV[6],old); redis.call('XDEL',KEYS[4],old) end; local next=redis.call('LPOP',KEYS[2]); if not next then redis.call('DEL',KEYS[1]); return {1,'cancelled'} end
+redis.call('SET',KEYS[1],next); local h=ARGV[1]..':run:'..next; local e=h..':events'; redis.call('HSET',h,'status','queued','updated_at',ARGV[4]); local m=redis.call('XADD',KEYS[4],'*','run_id',next,'job',ARGV[3]); redis.call('HSET',h,'queue_message_id',m); redis.call('XADD',e,'*','type','queued','at',ARGV[4]); return {1,'cancelled'}
 LUA,
                 'retry' => <<<'LUA'
-local active=redis.call('GET',KEYS[1]); if active~=ARGV[1] then return {0,'not-active'} end; local status=redis.call('HGET',KEYS[2],'status'); local hb=tonumber(redis.call('HGET',KEYS[2],'heartbeat_at') or '0'); local up=tonumber(redis.call('HGET',KEYS[2],'updated_at') or '0'); local seen=hb>0 and hb or up; if status~='blocked' and not ((status=='running' or status=='queued') and seen<=tonumber(ARGV[3])) then return {0,status or 'missing'} end
-local old=redis.call('HGET',KEYS[2],'queue_message_id'); if old then redis.call('XACK',KEYS[4],ARGV[4],old) end; redis.call('DEL',KEYS[3]); redis.call('HSET',KEYS[2],'status','queued','updated_at',ARGV[2],'started_at','','finished_at','','current_task','','current_task_id','','current_task_index','-1','task_progress','0','progress_message','','worker_id','','heartbeat_at','0','error','','resolution','retry'); local m=redis.call('XADD',KEYS[4],'*','run_id',ARGV[1],'job',ARGV[5]); redis.call('HSET',KEYS[2],'queue_message_id',m); redis.call('XADD',KEYS[5],'*','type','retried','at',ARGV[2]); return {1,ARGV[1]}
+local active=redis.call('GET',KEYS[1]); if active~=ARGV[1] then return {0,'not-active'} end; local status=redis.call('HGET',KEYS[2],'status'); local hb=tonumber(redis.call('HGET',KEYS[2],'heartbeat_at') or '0'); local up=tonumber(redis.call('HGET',KEYS[2],'updated_at') or '0'); local seen=hb>0 and hb or up; if status~='blocked' and not ((status=='running' or status=='queued' or status=='cancelling') and seen<=tonumber(ARGV[3])) then return {0,status or 'missing'} end
+local old=redis.call('HGET',KEYS[2],'queue_message_id'); if old then redis.call('XACK',KEYS[4],ARGV[4],old) end; redis.call('DEL',KEYS[3]); redis.call('HSET',KEYS[2],'status','queued','updated_at',ARGV[2],'started_at','','finished_at','','current_task','','current_task_id','','current_task_index','-1','task_progress','0','progress_message','','worker_id','','heartbeat_at','0','error','','resolution','retry','cancel_requested_at','','cancel_reason',''); local m=redis.call('XADD',KEYS[4],'*','run_id',ARGV[1],'job',ARGV[5]); redis.call('HSET',KEYS[2],'queue_message_id',m); redis.call('XADD',KEYS[5],'*','type','retried','at',ARGV[2]); return {1,ARGV[1]}
 LUA,
                 default => throw new RedisException("Unknown script: {$name}"),
             };
@@ -548,7 +559,7 @@ namespace Pipeliner\Monitor {
             $data = map($this->redis->command(['HGETALL', $this->keys->run($id)]));
             if ($data === []) { throw new PipelinerException("Run not found: {$id}"); }
             $status = $data['status'] ?? 'unknown';
-            if ($status === 'running' || $status === 'queued') {
+            if ($status === 'running' || $status === 'queued' || $status === 'cancelling') {
                 $seen = max((int) ($data['heartbeat_at'] ?? 0), (int) ($data['updated_at'] ?? 0));
                 if ($seen > 0 && $seen <= ((int) floor(microtime(true) * 1000) - $this->staleAfterSeconds * 1000)) { $status = 'stale'; }
             }
@@ -557,10 +568,64 @@ namespace Pipeliner\Monitor {
     }
 }
 
+namespace Pipeliner\Cancellation {
+    use Pipeliner\Exception\PipelinerException;
+    use Pipeliner\Monitor\Monitor;
+    use Pipeliner\Redis\Keyspace;
+    use Pipeliner\Redis\Scripts;
+
+    final readonly class CancellationResult
+    {
+        /** Создаёт результат запроса отмены с идентификатором запуска и достигнутым состоянием. */
+        public function __construct(public string $runId, public string $status) {}
+
+        /** @return array{run_id:string,status:string} Возвращает результат отмены в форме для JSON-ответа. */
+        public function toArray(): array { return ['run_id' => $this->runId, 'status' => $this->status]; }
+    }
+
+    final readonly class Cancellation
+    {
+        /** Создаёт сервис атомарного запроса остановки активной джобы. */
+        public function __construct(private Scripts $scripts, private Keyspace $keys, private Monitor $monitor, private string $group) {}
+
+        /** Находит активный запуск джобы, запрашивает его отмену и возвращает итог запроса. */
+        public function cancelJob(string $jobName, string $reason = ''): CancellationResult
+        {
+            $job = $this->monitor->job($jobName);
+            if ($job->activeRunId === null) { throw new PipelinerException("Job is not active: {$jobName}"); }
+
+            return $this->cancelRun($job->activeRunId, $reason);
+        }
+
+        /** Атомарно отменяет queued-запуск либо переводит выполняющийся запуск в cancelling. */
+        public function cancelRun(string $runId, string $reason = ''): CancellationResult
+        {
+            if (strlen($reason) > 1000) { throw new PipelinerException('Cancellation reason must not exceed 1000 bytes.'); }
+            $run = $this->monitor->run($runId);
+            if ($run->effectiveStatus === 'stale') { throw new PipelinerException('Stale runs require an explicit retry or skip decision.'); }
+            $jobName = $run->data['job'];
+            $now = (int) floor(microtime(true) * 1000);
+            $reply = $this->scripts->run('cancel', [
+                $this->keys->active($jobName),
+                $this->keys->waiting($jobName),
+                $this->keys->run($runId),
+                $this->keys->ready(),
+                $this->keys->events($runId),
+            ], [$this->keys->root(), $runId, $jobName, $now, $reason, $this->group]);
+            if (!is_array($reply) || (int) ($reply[0] ?? 0) !== 1) {
+                throw new PipelinerException('Run cannot be cancelled: ' . (string) ($reply[1] ?? 'unknown'));
+            }
+
+            return new CancellationResult($runId, (string) $reply[1]);
+        }
+    }
+}
+
 namespace Pipeliner\Task {
     use Pipeliner\Definition\DefinitionCodec;
     use Pipeliner\Definition\OutputReference;
     use Pipeliner\Exception\PipelinerException;
+    use Pipeliner\Exception\TaskCancelledException;
     use Pipeliner\Redis\Keyspace;
     use Pipeliner\Redis\RespClient;
     use function Pipeliner\Redis\hset;
@@ -572,6 +637,18 @@ namespace Pipeliner\Task {
         public function __construct(private RespClient $redis, private Keyspace $keys, public string $runId, public string $taskRunId, private string $directory) {}
         /** Возвращает изолированную рабочую директорию текущего запуска. */
         public function workDirectory(): string { return $this->directory; }
+        /** Проверяет наличие запроса отмены, чтобы таск мог корректно завершить собственные внешние операции. */
+        public function cancellationRequested(): bool
+        {
+            $requestedAt = $this->redis->command(['HGET', $this->keys->run($this->runId), 'cancel_requested_at']);
+
+            return $requestedAt !== null && $requestedAt !== '';
+        }
+        /** Выбрасывает специальное исключение, если для текущей джобы запрошена отмена. */
+        public function throwIfCancellationRequested(): void
+        {
+            if ($this->cancellationRequested()) { throw new TaskCancelledException("Run cancellation requested: {$this->runId}"); }
+        }
         /** Сохраняет процент и сообщение прогресса в состоянии и потоке событий запуска. */
         public function progress(int $percent, string $message = ''): void
         {
@@ -619,9 +696,13 @@ namespace Pipeliner\Task {
             $context = new TaskContext($this->redis, $this->keys, $runId, $taskRunId, $directory);
             try {
                 $result = ((new TaskLoader($job->tasksDirectory))->load($step->name))($context, $input);
+                $context->throwIfCancellationRequested();
                 $json = json_encode($result, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
                 $this->redis->command(['HSET', $this->keys->results($runId), $step->id, $json]);
                 $this->redis->command(['XADD', $this->keys->events($runId), '*', 'type', 'task_completed', 'task', $step->name, 'task_id', $step->id, 'at', (int) floor(microtime(true) * 1000)]);
+            } catch (TaskCancelledException $error) {
+                $this->redis->command(['XADD', $this->keys->events($runId), '*', 'type', 'task_cancellation_observed', 'task', $step->name, 'task_id', $step->id, 'at', (int) floor(microtime(true) * 1000)]);
+                throw $error;
             } catch (\Throwable $error) {
                 $message = get_class($error) . ': ' . $error->getMessage();
                 $this->redis->command(hset($this->keys->run($runId), ['error' => $message, 'updated_at' => (int) floor(microtime(true) * 1000)]));
@@ -702,29 +783,59 @@ namespace Pipeliner\Worker {
                     $this->redis->command(['XACK', $this->keys->ready(), $group, $messageId]); return;
                 }
                 $job = $this->codec->decode($run['definition']); $now = (int) floor(microtime(true) * 1000);
-                $this->redis->command(hset($this->keys->run($runId), ['status' => 'running', 'worker_id' => $consumer, 'started_at' => $run['started_at'] !== '' ? $run['started_at'] : $now, 'updated_at' => $now, 'heartbeat_at' => $now]));
-                $this->redis->command(['XADD', $this->keys->events($runId), '*', 'type', 'started', 'at', $now, 'worker_id', $consumer]);
+                $started = $this->scripts->run('start', [$this->keys->active($jobName), $this->keys->run($runId), $this->keys->events($runId)], [$runId, $run['started_at'] !== '' ? $run['started_at'] : $now, $consumer]);
+                if (!is_array($started) || (int) ($started[0] ?? 0) !== 1) {
+                    if (($started[1] ?? '') === 'cancelling') { $this->finishCancellation($runId, $jobName, $group); }
+                    else { $this->redis->command(['XACK', $this->keys->ready(), $group, $messageId]); }
+                    return;
+                }
                 foreach ($job->tasks as $index => $task) {
+                    if ($this->cancellationRequested($runId)) { $this->finishCancellation($runId, $jobName, $group); return; }
                     $now = (int) floor(microtime(true) * 1000);
                     $this->redis->command(hset($this->keys->run($runId), ['current_task' => $task->name, 'current_task_id' => $task->id, 'current_task_index' => $index, 'task_progress' => 0, 'progress_message' => '', 'updated_at' => $now, 'heartbeat_at' => $now]));
-                    $exit = $this->subprocess($runId, $index);
-                    if ($exit !== 0) {
-                        $error = (string) ($this->redis->command(['HGET', $this->keys->run($runId), 'error']) ?? "Task process exited with code {$exit}");
-                        $this->scripts->run('block', [$this->keys->active($jobName), $this->keys->run($runId), $this->keys->events($runId)], [$runId, (int) floor(microtime(true) * 1000), $error]);
+                    $execution = $this->subprocess($runId, $index);
+                    if ($execution['cancelled'] || $this->cancellationRequested($runId)) { $this->finishCancellation($runId, $jobName, $group); return; }
+                    if ($execution['exit'] !== 0) {
+                        $error = (string) ($this->redis->command(['HGET', $this->keys->run($runId), 'error']) ?? "Task process exited with code {$execution['exit']}");
+                        $blocked = $this->scripts->run('block', [$this->keys->active($jobName), $this->keys->run($runId), $this->keys->events($runId)], [$runId, (int) floor(microtime(true) * 1000), $error]);
+                        if (is_array($blocked) && ($blocked[1] ?? '') === 'cancelling') { $this->finishCancellation($runId, $jobName, $group); return; }
                         $this->redis->command(['XACK', $this->keys->ready(), $group, $messageId]); return;
                     }
                 }
-                $this->scripts->run('finish', [$this->keys->active($jobName), $this->keys->waiting($jobName), $this->keys->run($runId), $this->keys->ready(), $this->keys->events($runId)], [$this->keys->root(), $runId, $jobName, (int) floor(microtime(true) * 1000), 'completed', 'completed', $group]);
+                $finished = $this->scripts->run('finish', [$this->keys->active($jobName), $this->keys->waiting($jobName), $this->keys->run($runId), $this->keys->ready(), $this->keys->events($runId)], [$this->keys->root(), $runId, $jobName, (int) floor(microtime(true) * 1000), 'completed', 'completed', $group]);
+                if (is_array($finished) && ($finished[1] ?? '') === 'cancelling') { $this->finishCancellation($runId, $jobName, $group); }
             } catch (\Throwable $error) {
                 if ($runId !== '' && $jobName !== '') {
-                    $this->scripts->run('block', [$this->keys->active($jobName), $this->keys->run($runId), $this->keys->events($runId)], [$runId, (int) floor(microtime(true) * 1000), get_class($error) . ': ' . $error->getMessage()]);
-                    $this->redis->command(['XACK', $this->keys->ready(), $group, $messageId]);
+                    if ($this->cancellationRequested($runId)) { $this->finishCancellation($runId, $jobName, $group); }
+                    else {
+                        $this->scripts->run('block', [$this->keys->active($jobName), $this->keys->run($runId), $this->keys->events($runId)], [$runId, (int) floor(microtime(true) * 1000), get_class($error) . ': ' . $error->getMessage()]);
+                        $this->redis->command(['XACK', $this->keys->ready(), $group, $messageId]);
+                    }
                 }
             }
         }
 
-        /** Запускает один таск в отдельном PHP-процессе и поддерживает heartbeat до его завершения. */
-        private function subprocess(string $runId, int $index): int
+        /** Проверяет в Redis, был ли запрошен останов текущего запуска. */
+        private function cancellationRequested(string $runId): bool
+        {
+            $requestedAt = $this->redis->command(['HGET', $this->keys->run($runId), 'cancel_requested_at']);
+
+            return $requestedAt !== null && $requestedAt !== '';
+        }
+
+        /** Завершает отменённый запуск, подтверждает сообщение и активирует ожидающий повтор либо освобождает джобу. */
+        private function finishCancellation(string $runId, string $jobName, string $group): void
+        {
+            $reply = $this->scripts->run('finish', [$this->keys->active($jobName), $this->keys->waiting($jobName), $this->keys->run($runId), $this->keys->ready(), $this->keys->events($runId)], [$this->keys->root(), $runId, $jobName, (int) floor(microtime(true) * 1000), 'cancelled', 'cancelled', $group]);
+            if (!is_array($reply) || (int) ($reply[0] ?? 0) !== 1) { throw new PipelinerException('Cancelled run no longer owns the job reservation.'); }
+        }
+
+        /**
+         * Запускает один таск, поддерживает heartbeat и завершает дочерний процесс после запроса отмены.
+         *
+         * @return array{exit:int,cancelled:bool}
+         */
+        private function subprocess(string $runId, int $index): array
         {
             $directory = $this->runtimeDirectory . '/' . $runId;
             if (!is_dir($directory) && !mkdir($directory, 0770, true) && !is_dir($directory)) { throw new PipelinerException("Cannot create runtime directory: {$directory}"); }
@@ -732,7 +843,7 @@ namespace Pipeliner\Worker {
             $spec = [0 => ['file', $null, 'r'], 1 => ['file', $directory . "/task-{$index}.out.log", 'a'], 2 => ['file', $directory . "/task-{$index}.err.log", 'a']];
             $process = proc_open([PHP_BINARY, $this->root . '/bin/task-process.php', $runId, (string) $index], $spec, $pipes, $this->root);
             if (!is_resource($process)) { throw new PipelinerException('Cannot start task process.'); }
-            $lastHeartbeat = 0; $exit = -1;
+            $lastHeartbeat = 0; $lastCancellationPoll = 0.0; $cancelObservedAt = null; $terminationSentAt = null; $forceSent = false; $exit = -1;
             do {
                 $status = proc_get_status($process);
                 if (!$status['running']) { $exit = (int) $status['exitcode']; break; }
@@ -741,10 +852,19 @@ namespace Pipeliner\Worker {
                     $ms = (int) floor(microtime(true) * 1000);
                     $this->redis->command(hset($this->keys->run($runId), ['heartbeat_at' => $ms, 'updated_at' => $ms])); $lastHeartbeat = $now;
                 }
+                $preciseNow = microtime(true);
+                if (($preciseNow - $lastCancellationPoll) * 1000 >= max(50, (int) ($this->config['cancel_poll_milliseconds'] ?? 500))) {
+                    if ($this->cancellationRequested($runId) && $cancelObservedAt === null) { $cancelObservedAt = $preciseNow; }
+                    $lastCancellationPoll = $preciseNow;
+                }
+                if ($cancelObservedAt !== null && $preciseNow - $cancelObservedAt >= max(0, (int) ($this->config['cancel_grace_seconds'] ?? 3))) {
+                    if ($terminationSentAt === null) { proc_terminate($process); $terminationSentAt = $preciseNow; }
+                    elseif (!$forceSent && $preciseNow - $terminationSentAt >= 1.0) { proc_terminate($process, 9); $forceSent = true; }
+                }
                 usleep(250000);
             } while (true);
             $closed = proc_close($process);
-            return $exit >= 0 ? $exit : $closed;
+            return ['exit' => $exit >= 0 ? $exit : $closed, 'cancelled' => $cancelObservedAt !== null];
         }
     }
 }
@@ -781,6 +901,7 @@ namespace Pipeliner\Recovery {
 }
 
 namespace Pipeliner {
+    use Pipeliner\Cancellation\Cancellation;
     use Pipeliner\Definition\DefinitionCodec;
     use Pipeliner\Definition\JobDefinition;
     use Pipeliner\Definition\JobLoader;
@@ -814,6 +935,8 @@ namespace Pipeliner {
         public function dispatcher(): Dispatcher { $r = $this->redis(); return new Dispatcher(new JobLoader($this->config['paths']['jobs']), new DefinitionCodec(), $r, new Scripts($r), $this->keys); }
         /** Создаёт сервис чтения состояния джоб и запусков. */
         public function monitor(): Monitor { return new Monitor($this->redis(), $this->keys, (int) $this->config['worker']['stale_after_seconds']); }
+        /** Создаёт сервис остановки queued/running-запусков с подтверждением со стороны worker. */
+        public function cancellation(): Cancellation { $r = $this->redis(); return new Cancellation(new Scripts($r), $this->keys, new Monitor($r, $this->keys, (int) $this->config['worker']['stale_after_seconds']), (string) $this->config['worker']['group']); }
         /** Создаёт worker для чтения Redis Stream и управления тасками. */
         public function worker(): Worker { $r = $this->redis(); return new Worker($r, new Scripts($r), $this->keys, new DefinitionCodec(), $this->config['worker'], PIPELINER_ROOT, $this->config['paths']['runtime']); }
         /** Создаёт исполнитель одного таска для внутреннего дочернего процесса. */

@@ -22,6 +22,16 @@ try {
             $id = $argv[2] ?? throw new InvalidArgumentException('Usage: run-status <run-id>');
             echo json_encode(pipeliner()->monitor()->run($id)->toArray(), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) . PHP_EOL;
             break;
+        case 'cancel':
+            $name = $argv[2] ?? throw new InvalidArgumentException('Usage: cancel <job> [reason]');
+            $result = pipeliner()->cancellation()->cancelJob($name, implode(' ', array_slice($argv, 3)));
+            echo json_encode($result->toArray(), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) . PHP_EOL;
+            break;
+        case 'cancel-run':
+            $id = $argv[2] ?? throw new InvalidArgumentException('Usage: cancel-run <run-id> [reason]');
+            $result = pipeliner()->cancellation()->cancelRun($id, implode(' ', array_slice($argv, 3)));
+            echo json_encode($result->toArray(), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) . PHP_EOL;
+            break;
         case 'blocked:retry':
             $id = $argv[2] ?? throw new InvalidArgumentException('Usage: blocked:retry <run-id>');
             pipeliner()->recovery()->retry($id);
@@ -39,6 +49,8 @@ php-pipeliner
   php bin/pipeliner.php worker [--once]
   php bin/pipeliner.php status <job>
   php bin/pipeliner.php run-status <run-id>
+  php bin/pipeliner.php cancel <job> [reason]
+  php bin/pipeliner.php cancel-run <run-id> [reason]
   php bin/pipeliner.php blocked:retry <run-id>
   php bin/pipeliner.php blocked:skip <run-id>
 

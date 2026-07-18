@@ -9,8 +9,32 @@ use Pipeliner\Definition\JobDefinition;
 use Pipeliner\Definition\TaskDefinition;
 use Pipeliner\Exception\JobAlreadyActiveException;
 
+putenv('PIPELINER_CANCEL_POLL_MS=50');
+putenv('PIPELINER_CANCEL_GRACE_SECONDS=0');
+
 $config = require dirname(__DIR__) . '/config/pipeliner.php';
 $app = Application::fromConfig($config);
+
+/** Ждёт выполнения условия до тайм-аута, не блокируя проверяемый дочерний worker. */
+$waitUntil = static function (callable $condition, float $timeoutSeconds = 10.0): bool {
+    $deadline = microtime(true) + $timeoutSeconds;
+    do {
+        if ($condition()) { return true; }
+        usleep(50_000);
+    } while (microtime(true) < $deadline);
+
+    return false;
+};
+
+$beforeWorkerConfig = $config;
+$beforeWorkerConfig['redis']['prefix'] .= ':before-worker';
+$beforeWorkerApp = Application::fromConfig($beforeWorkerConfig);
+$cancelledWithoutGroupRun = $beforeWorkerApp->dispatcher()->dispatchFile(__DIR__ . '/fixtures/jobs/cancellable.job.php');
+$cancelledWithoutGroup = $beforeWorkerApp->cancellation()->cancelRun($cancelledWithoutGroupRun, 'worker not started');
+assert($cancelledWithoutGroup->status === 'cancelled');
+assert($beforeWorkerApp->monitor()->job('cancellable.job')->state === 'free');
+
+echo "PASS queued run can be cancelled before the first worker starts" . PHP_EOL;
 
 $externalJobFile = __DIR__ . '/fixtures/jobs/selftest.job.php';
 $first = $app->dispatcher()->dispatchFile($externalJobFile);
@@ -59,3 +83,70 @@ assert($app->monitor()->job('failing.job')->state === 'free');
 assert($app->monitor()->run($badRun)->effectiveStatus === 'failed');
 
 echo "PASS blocked run requires explicit retry or skip" . PHP_EOL;
+
+$cancellableJobFile = __DIR__ . '/fixtures/jobs/cancellable.job.php';
+$cancellableRun = $app->dispatcher()->dispatchFile($cancellableJobFile);
+$null = PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null';
+$workerProcess = null;
+$workerPipes = [];
+try {
+    $workerProcess = proc_open(
+        [PHP_BINARY, dirname(__DIR__) . '/bin/pipeliner.php', 'worker', '--once'],
+        [0 => ['file', $null, 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+        $workerPipes,
+        dirname(__DIR__),
+    );
+    assert(is_resource($workerProcess));
+    /** Проверяет, что worker уже начал именно долгий тестовый таск. */
+    $running = $waitUntil(static function () use ($app, $cancellableRun): bool {
+        $run = $app->monitor()->run($cancellableRun);
+
+        return $run->effectiveStatus === 'running' && ($run->data['current_task'] ?? '') === 'wait.task';
+    });
+    assert($running);
+
+    $cancellation = $app->cancellation()->cancelJob('cancellable.job', 'integration test');
+    assert($cancellation->runId === $cancellableRun);
+    assert($cancellation->status === 'cancelling');
+    $workerExitCode = null;
+    /** Проверяет, что worker подтвердил остановку дочернего процесса и завершился. */
+    $workerStopped = $waitUntil(static function () use ($workerProcess, &$workerExitCode): bool {
+        $status = proc_get_status($workerProcess);
+        if ($status['running']) { return false; }
+        $workerExitCode = (int) $status['exitcode'];
+
+        return true;
+    });
+    assert($workerStopped);
+
+    foreach ($workerPipes as $pipe) { fclose($pipe); }
+    $closedExit = proc_close($workerProcess);
+    $workerProcess = null;
+    assert($workerExitCode === 0 || $closedExit === 0);
+} finally {
+    if (is_resource($workerProcess)) {
+        if (proc_get_status($workerProcess)['running']) { proc_terminate($workerProcess, 9); }
+        foreach ($workerPipes as $pipe) { if (is_resource($pipe)) { fclose($pipe); } }
+        proc_close($workerProcess);
+    }
+}
+
+$cancelled = $app->monitor()->run($cancellableRun);
+assert($cancelled->effectiveStatus === 'cancelled');
+assert($cancelled->data['resolution'] === 'cancelled');
+assert($cancelled->data['cancel_reason'] === 'integration test');
+assert($app->monitor()->job('cancellable.job')->state === 'free');
+
+$queuedAgain = $app->dispatcher()->dispatchFile($cancellableJobFile);
+$waitingAfterCancellation = $app->dispatcher()->enqueueFileAfterCurrent($cancellableJobFile);
+$cancelledBeforeStart = $app->cancellation()->cancelRun($queuedAgain, 'cancel before start');
+assert($cancelledBeforeStart->status === 'cancelled');
+assert($app->monitor()->run($queuedAgain)->effectiveStatus === 'cancelled');
+$afterQueuedCancellation = $app->monitor()->job('cancellable.job');
+assert($afterQueuedCancellation->activeRunId === $waitingAfterCancellation);
+assert($afterQueuedCancellation->state === 'queued');
+assert($afterQueuedCancellation->waitingRuns === 0);
+$app->cancellation()->cancelRun($waitingAfterCancellation, 'clean up promoted run');
+assert($app->monitor()->job('cancellable.job')->state === 'free');
+
+echo "PASS running task is stopped, cancelled and can be dispatched again" . PHP_EOL;

@@ -38,5 +38,7 @@ return [
         'block_milliseconds' => (int) $env('PIPELINER_WORKER_BLOCK_MS', '5000'),
         'heartbeat_seconds' => (int) $env('PIPELINER_HEARTBEAT_SECONDS', '10'),
         'stale_after_seconds' => (int) $env('PIPELINER_STALE_AFTER_SECONDS', '60'),
+        'cancel_poll_milliseconds' => (int) $env('PIPELINER_CANCEL_POLL_MS', '500'),
+        'cancel_grace_seconds' => (int) $env('PIPELINER_CANCEL_GRACE_SECONDS', '3'),
     ],
 ];
