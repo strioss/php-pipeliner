@@ -267,8 +267,17 @@ namespace Pipeliner\Redis {
         private function connect(): void
         {
             if (is_resource($this->socket)) { return; }
-            $scheme = ($this->config['tls'] ?? false) ? 'tls' : 'tcp';
-            $address = sprintf('%s://%s:%d', $scheme, $this->config['host'], $this->config['port']);
+
+            $unixSocket = $this->config['socket'] ?? null;
+            // Непустой Unix socket имеет приоритет над TCP/TLS-настройками host и port.
+            if (is_string($unixSocket) && $unixSocket !== '') {
+                $address = str_starts_with($unixSocket, 'unix://')
+                    ? $unixSocket
+                    : 'unix://' . $unixSocket;
+            } else {
+                $scheme = ($this->config['tls'] ?? false) ? 'tls' : 'tcp';
+                $address = sprintf('%s://%s:%d', $scheme, $this->config['host'], $this->config['port']);
+            }
             $code = 0; $message = '';
             $socket = @stream_socket_client($address, $code, $message, (float) $this->config['connect_timeout']);
             if ($socket === false) {

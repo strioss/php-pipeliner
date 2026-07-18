@@ -102,6 +102,47 @@ php bin/pipeliner.php worker
 
 Для параллельного выполнения разных джоб можно запустить несколько workers. Атомарное резервирование имени джобы всё равно не позволит двум workers одновременно выполнять два экземпляра одной и той же джобы.
 
+### Права на рабочую директорию
+
+В корне Pipeliner используется каталог `var/`, а не `vars/`. Запись требуется прежде всего в `var/runs/` пользователю операционной системы, от имени которого работает worker и запускаются дочерние процессы тасков.
+
+Для каждого запуска worker создаёт отдельную директорию:
+
+```text
+var/runs/<run-id>/
+    task-0.out.log
+    task-0.err.log
+    task-1.out.log
+    task-1.err.log
+```
+
+В эту же директорию указывает `$context->workDirectory()`, поэтому таски могут сохранять в ней временные и результирующие файлы.
+
+Пользователю веб-приложения, который только вызывает `dispatch()` или `dispatchFile()` и ставит джобу в Redis, запись в `var/` не требуется. Если веб-приложение и worker работают от разных пользователей, права записи достаточно предоставить только пользователю worker.
+
+Пример для отдельного пользователя `pipeliner` на Linux:
+
+```bash
+sudo mkdir -p /opt/php-pipeliner/var/runs
+sudo chown -R pipeliner:pipeliner /opt/php-pipeliner/var
+sudo chmod -R 770 /opt/php-pipeliner/var
+```
+
+Если несколько системных пользователей должны работать с этой директорией, безопаснее создать для них общую группу и назначить её каталогу, чем открывать запись всем пользователям.
+
+Не рекомендуется использовать:
+
+```bash
+chmod -R 777 /opt/php-pipeliner/var
+```
+
+Помимо `var/runs/`, worker должен иметь:
+
+- право чтения job- и task-файлов;
+- право запуска PHP;
+- доступ к Redis по TCP или к файлу Unix socket;
+- права на файлы, директории, БД и внешние сервисы, с которыми работают конкретные таски.
+
 ## Мониторинг
 
 Мониторинг читает состояние из Redis и не ожидает окончания джобы. Его можно безопасно вызывать из контроллера, AJAX-обработчика или фонового скрипта.
@@ -291,6 +332,7 @@ php bin/pipeliner.php blocked:skip <run-id>
 Основные переменные окружения:
 
 ```text
+PIPELINER_REDIS_SOCKET=
 PIPELINER_REDIS_HOST=127.0.0.1
 PIPELINER_REDIS_PORT=6379
 PIPELINER_REDIS_USERNAME=
@@ -301,6 +343,33 @@ PIPELINER_REDIS_PREFIX=pipeliner
 PIPELINER_JOBS_DIRECTORY=/srv/my-site/long-processes
 PIPELINER_STALE_AFTER_SECONDS=60
 ```
+
+### Подключение Redis через Unix socket
+
+На Linux и других Unix-подобных системах Redis можно подключить через локальный Unix socket вместо TCP:
+
+```text
+PIPELINER_REDIS_SOCKET=/run/redis/redis.sock
+```
+
+Можно также указать полный URI:
+
+```text
+PIPELINER_REDIS_SOCKET=unix:///run/redis/redis.sock
+```
+
+Если `PIPELINER_REDIS_SOCKET` задан и не пуст, он имеет приоритет над `PIPELINER_REDIS_HOST`, `PIPELINER_REDIS_PORT` и `PIPELINER_REDIS_TLS`. Настройки `PIPELINER_REDIS_USERNAME`, `PIPELINER_REDIS_PASSWORD`, `PIPELINER_REDIS_DATABASE`, тайм-ауты и префикс ключей продолжают применяться.
+
+Пользователь операционной системы, от имени которого запущены PHP worker и веб-приложение, должен иметь права чтения и записи на файл сокета и права доступа ко всем его родительским директориям. Путь к сокету должен быть одинаково доступен веб-процессу, CLI и workers.
+
+Пример фрагмента конфигурации Redis Server:
+
+```text
+unixsocket /run/redis/redis.sock
+unixsocketperm 770
+```
+
+После изменения конфигурации Redis необходимо перезапустить его и добавить пользователя PHP в группу, которой принадлежит сокет. Конкретные имя пользователя, группа и путь зависят от операционной системы и способа установки Redis.
 
 `PIPELINER_JOBS_DIRECTORY` задаёт необязательный каталог по умолчанию для короткого вызова `dispatch('name.job')`. При использовании `dispatchFile()` он не требуется.
 

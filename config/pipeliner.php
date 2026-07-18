@@ -18,6 +18,7 @@ $nullableEnv = static function (string $name): ?string {
 
 return [
     'redis' => [
+        'socket' => $nullableEnv('PIPELINER_REDIS_SOCKET'),
         'host' => $env('PIPELINER_REDIS_HOST', '127.0.0.1'),
         'port' => (int) $env('PIPELINER_REDIS_PORT', '6379'),
         'username' => $nullableEnv('PIPELINER_REDIS_USERNAME'),
@@ -30,7 +31,6 @@ return [
     ],
     'paths' => [
         'jobs' => $env('PIPELINER_JOBS_DIRECTORY', PIPELINER_ROOT . '/jobs'),
-        'lua' => PIPELINER_ROOT . '/lua',
         'runtime' => PIPELINER_ROOT . '/var/runs',
     ],
     'worker' => [
