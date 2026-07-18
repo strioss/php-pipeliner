@@ -1,0 +1,718 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Pipeliner\Exception {
+    class PipelinerException extends \RuntimeException {}
+
+    final class RedisException extends PipelinerException {}
+
+    final class JobAlreadyActiveException extends PipelinerException
+    {
+        public function __construct(
+            public readonly string $jobName,
+            public readonly string $activeRunId,
+            public readonly string $activeStatus,
+        ) {
+            parent::__construct("Job '{$jobName}' is already active.");
+        }
+    }
+}
+
+namespace Pipeliner\Definition {
+    use Pipeliner\Exception\PipelinerException;
+
+    final readonly class JobDefinition
+    {
+        public string $tasksDirectory;
+
+        /** @param list<TaskDefinition> $tasks */
+        public function __construct(public string $name, public string $file, public array $tasks, ?string $tasksDirectory = null)
+        {
+            if (!preg_match('/^[a-zA-Z][a-zA-Z0-9_-]*\.job$/', $name)) {
+                throw new PipelinerException("Job name must end with .job: {$name}");
+            }
+            if ($tasks === []) {
+                throw new PipelinerException("Job {$name} must contain at least one task.");
+            }
+            $ids = [];
+            foreach ($tasks as $task) {
+                if (!$task instanceof TaskDefinition) {
+                    throw new PipelinerException('Every job step must be a TaskDefinition.');
+                }
+                if (isset($ids[$task->id])) {
+                    throw new PipelinerException("Duplicate task id: {$task->id}");
+                }
+                $ids[$task->id] = true;
+            }
+
+            $directory = realpath($tasksDirectory ?? dirname($file) . '/tasks');
+            if ($directory === false || !is_dir($directory)) {
+                throw new PipelinerException('Tasks directory not found next to job: ' . ($tasksDirectory ?? dirname($file) . '/tasks'));
+            }
+            $this->tasksDirectory = $directory;
+        }
+
+        /** @param list<TaskDefinition> $tasks */
+        public static function fromFile(string $file, array $tasks): self
+        {
+            $basename = basename($file);
+            if (!str_ends_with($basename, '.job.php')) {
+                throw new PipelinerException('Job filename must end with .job.php.');
+            }
+            return new self(substr($basename, 0, -4), $file, $tasks);
+        }
+    }
+
+    final class DefinitionCodec
+    {
+        public function encode(JobDefinition $job): string
+        {
+            return json_encode([
+                'name' => $job->name,
+                'file' => $job->file,
+                'tasks_directory' => $job->tasksDirectory,
+                'tasks' => array_map(fn (TaskDefinition $task): array => [
+                    'name' => $task->name,
+                    'id' => $task->id,
+                    'input' => $this->encodeValue($task->input),
+                ], $job->tasks),
+            ], JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+        }
+
+        public function decode(string $json): JobDefinition
+        {
+            $data = json_decode($json, true, 512, JSON_THROW_ON_ERROR);
+            if (!is_array($data) || !is_array($data['tasks'] ?? null)) {
+                throw new PipelinerException('Invalid job definition snapshot.');
+            }
+            $tasks = [];
+            foreach ($data['tasks'] as $task) {
+                if (!is_array($task) || !is_array($task['input'] ?? null)) {
+                    throw new PipelinerException('Invalid task definition snapshot.');
+                }
+                $tasks[] = new TaskDefinition(
+                    (string) ($task['name'] ?? ''),
+                    (string) ($task['id'] ?? ''),
+                    $this->decodeValue($task['input']),
+                );
+            }
+            return new JobDefinition(
+                (string) ($data['name'] ?? ''),
+                (string) ($data['file'] ?? ''),
+                $tasks,
+                (string) ($data['tasks_directory'] ?? ''),
+            );
+        }
+
+        private function encodeValue(mixed $value): mixed
+        {
+            if ($value instanceof OutputReference) {
+                return ['$pipeliner_result' => $value->path];
+            }
+            if (is_array($value)) {
+                return array_map(fn (mixed $item): mixed => $this->encodeValue($item), $value);
+            }
+            if (is_object($value) || is_resource($value)) {
+                throw new PipelinerException('Inputs may contain only JSON values and result() references.');
+            }
+            return $value;
+        }
+
+        private function decodeValue(mixed $value): mixed
+        {
+            if (is_array($value) && count($value) === 1 && isset($value['$pipeliner_result'])) {
+                return new OutputReference((string) $value['$pipeliner_result']);
+            }
+            if (is_array($value)) {
+                return array_map(fn (mixed $item): mixed => $this->decodeValue($item), $value);
+            }
+            return $value;
+        }
+    }
+
+    final readonly class JobLoader
+    {
+        public function __construct(private string $directory) {}
+
+        public function load(string $name): JobDefinition
+        {
+            if (!preg_match('/^[a-zA-Z][a-zA-Z0-9_-]*\.job$/', $name)) {
+                throw new PipelinerException("Job name must end with .job: {$name}");
+            }
+            return $this->loadFile($this->directory . '/' . $name . '.php');
+        }
+
+        public function loadFile(string $file): JobDefinition
+        {
+            $path = realpath($file);
+            if ($path === false || !is_file($path)) {
+                throw new PipelinerException("Job file not found: {$file}");
+            }
+            if (!str_ends_with(basename($path), '.job.php')) {
+                throw new PipelinerException("Job filename must end with .job.php: {$path}");
+            }
+            $definition = (static fn (string $__path): mixed => require $__path)($path);
+            if (!$definition instanceof JobDefinition) {
+                throw new PipelinerException("Job file must return JobDefinition: {$path}");
+            }
+            return $definition;
+        }
+    }
+}
+
+namespace Pipeliner\Redis {
+    use Pipeliner\Exception\RedisException;
+
+    final readonly class Keyspace
+    {
+        private string $root;
+
+        public function __construct(string $prefix)
+        {
+            $safe = preg_replace('/[^a-zA-Z0-9_-]/', '_', $prefix) ?: 'pipeliner';
+            $this->root = '{' . $safe . '}';
+        }
+
+        public function root(): string { return $this->root; }
+        public function ready(): string { return $this->root . ':runs:ready'; }
+        public function active(string $job): string { return $this->root . ':job:' . $job . ':active'; }
+        public function waiting(string $job): string { return $this->root . ':job:' . $job . ':waiting'; }
+        public function history(string $job): string { return $this->root . ':job:' . $job . ':history'; }
+        public function run(string $id): string { return $this->root . ':run:' . $id; }
+        public function results(string $id): string { return $this->root . ':run:' . $id . ':results'; }
+        public function events(string $id): string { return $this->root . ':run:' . $id . ':events'; }
+    }
+
+    final class RespClient
+    {
+        /** @var resource|null */
+        private $socket = null;
+
+        /** @param array<string, mixed> $config */
+        public function __construct(private readonly array $config) {}
+
+        /** @param list<string|int|float> $parts */
+        public function command(array $parts, ?float $timeout = null): mixed
+        {
+            $this->connect();
+            $this->timeout($timeout ?? (float) $this->config['read_timeout']);
+            $payload = '*' . count($parts) . "\r\n";
+            foreach ($parts as $part) {
+                $value = (string) $part;
+                $payload .= '$' . strlen($value) . "\r\n{$value}\r\n";
+            }
+            $offset = 0;
+            while ($offset < strlen($payload)) {
+                $written = fwrite($this->socket, substr($payload, $offset));
+                if ($written === false || $written === 0) {
+                    $this->close();
+                    throw new RedisException('Failed to write to Redis.');
+                }
+                $offset += $written;
+            }
+            return $this->reply();
+        }
+
+        public function close(): void
+        {
+            if (is_resource($this->socket)) { fclose($this->socket); }
+            $this->socket = null;
+        }
+
+        private function connect(): void
+        {
+            if (is_resource($this->socket)) { return; }
+            $scheme = ($this->config['tls'] ?? false) ? 'tls' : 'tcp';
+            $address = sprintf('%s://%s:%d', $scheme, $this->config['host'], $this->config['port']);
+            $code = 0; $message = '';
+            $socket = @stream_socket_client($address, $code, $message, (float) $this->config['connect_timeout']);
+            if ($socket === false) {
+                throw new RedisException("Cannot connect to Redis {$address}: {$message} ({$code})");
+            }
+            $this->socket = $socket;
+            stream_set_blocking($socket, true);
+            if (($this->config['password'] ?? null) !== null) {
+                $auth = ($this->config['username'] ?? null) === null
+                    ? ['AUTH', $this->config['password']]
+                    : ['AUTH', $this->config['username'], $this->config['password']];
+                $this->command($auth);
+            }
+            if ((int) ($this->config['database'] ?? 0) !== 0) {
+                $this->command(['SELECT', (int) $this->config['database']]);
+            }
+        }
+
+        private function reply(): mixed
+        {
+            return match ($this->bytes(1)) {
+                '+' => $this->line(),
+                '-' => throw new RedisException('Redis error: ' . $this->line()),
+                ':' => (int) $this->line(),
+                '$' => $this->bulk(),
+                '*' => $this->arrayReply(),
+                '_' => $this->nullReply(),
+                '#' => $this->line() === 't',
+                ',' => (float) $this->line(),
+                default => throw new RedisException('Unsupported Redis response.'),
+            };
+        }
+
+        private function bulk(): ?string
+        {
+            $length = (int) $this->line();
+            if ($length === -1) { return null; }
+            $value = $this->bytes($length);
+            if ($this->bytes(2) !== "\r\n") { throw new RedisException('Malformed Redis bulk response.'); }
+            return $value;
+        }
+
+        /** @return list<mixed>|null */
+        private function arrayReply(): ?array
+        {
+            $count = (int) $this->line();
+            if ($count === -1) { return null; }
+            $items = [];
+            for ($i = 0; $i < $count; $i++) { $items[] = $this->reply(); }
+            return $items;
+        }
+
+        private function nullReply(): null { $this->line(); return null; }
+
+        private function line(): string
+        {
+            $line = fgets($this->socket);
+            if ($line === false) { $this->readFailure(); }
+            return substr($line, 0, -2);
+        }
+
+        private function bytes(int $length): string
+        {
+            $result = '';
+            while (strlen($result) < $length) {
+                $chunk = fread($this->socket, $length - strlen($result));
+                if ($chunk === false || $chunk === '') { $this->readFailure(); }
+                $result .= $chunk;
+            }
+            return $result;
+        }
+
+        private function readFailure(): never
+        {
+            $meta = is_resource($this->socket) ? stream_get_meta_data($this->socket) : [];
+            $this->close();
+            throw new RedisException(($meta['timed_out'] ?? false) ? 'Redis read timed out.' : 'Redis connection closed.');
+        }
+
+        private function timeout(float $timeout): void
+        {
+            $seconds = (int) floor($timeout);
+            stream_set_timeout($this->socket, $seconds, (int) (($timeout - $seconds) * 1_000_000));
+        }
+    }
+
+    final readonly class Scripts
+    {
+        public function __construct(private RespClient $redis) {}
+
+        /** @param list<string> $keys @param list<string|int|float> $args */
+        public function run(string $name, array $keys, array $args = []): mixed
+        {
+            return $this->redis->command(['EVAL', $this->source($name), count($keys), ...$keys, ...$args]);
+        }
+
+        private function source(string $name): string
+        {
+            return match ($name) {
+                'dispatch' => <<<'LUA'
+local active=redis.call('GET',KEYS[1]); if active then return {0,active} end
+redis.call('SET',KEYS[1],ARGV[1]); redis.call('HSET',KEYS[2],'id',ARGV[1],'job',ARGV[2],'status','queued','definition',ARGV[3],'created_at',ARGV[4],'updated_at',ARGV[4],'task_count',ARGV[5],'current_task','','current_task_id','','current_task_index','-1','task_progress','0','progress_message','','worker_id','','heartbeat_at','0','started_at','','finished_at','','error','','resolution','')
+redis.call('ZADD',KEYS[3],ARGV[4],ARGV[1]); local m=redis.call('XADD',KEYS[4],'*','run_id',ARGV[1],'job',ARGV[2]); redis.call('HSET',KEYS[2],'queue_message_id',m); redis.call('XADD',KEYS[5],'*','type','queued','at',ARGV[4]); return {1,ARGV[1]}
+LUA,
+                'enqueue' => <<<'LUA'
+redis.call('HSET',KEYS[3],'id',ARGV[1],'job',ARGV[2],'definition',ARGV[3],'created_at',ARGV[4],'updated_at',ARGV[4],'task_count',ARGV[5],'current_task','','current_task_id','','current_task_index','-1','task_progress','0','progress_message','','worker_id','','heartbeat_at','0','started_at','','finished_at','','error','','resolution',''); redis.call('ZADD',KEYS[4],ARGV[4],ARGV[1]); local active=redis.call('GET',KEYS[1])
+if active then redis.call('HSET',KEYS[3],'status','waiting'); redis.call('RPUSH',KEYS[2],ARGV[1]); redis.call('XADD',KEYS[6],'*','type','waiting','at',ARGV[4]); return {1,'waiting',active} end
+redis.call('SET',KEYS[1],ARGV[1]); redis.call('HSET',KEYS[3],'status','queued'); local m=redis.call('XADD',KEYS[5],'*','run_id',ARGV[1],'job',ARGV[2]); redis.call('HSET',KEYS[3],'queue_message_id',m); redis.call('XADD',KEYS[6],'*','type','queued','at',ARGV[4]); return {1,'queued',''}
+LUA,
+                'finish' => <<<'LUA'
+local active=redis.call('GET',KEYS[1]); if active~=ARGV[2] then return {0,active or ''} end; local old=redis.call('HGET',KEYS[3],'queue_message_id'); if old then redis.call('XACK',KEYS[4],ARGV[7],old) end
+redis.call('HSET',KEYS[3],'status',ARGV[5],'resolution',ARGV[6],'updated_at',ARGV[4],'finished_at',ARGV[4],'heartbeat_at',ARGV[4],'task_progress','100'); redis.call('XADD',KEYS[5],'*','type',ARGV[5],'at',ARGV[4],'resolution',ARGV[6]); local next=redis.call('LPOP',KEYS[2]); if not next then redis.call('DEL',KEYS[1]); return {1,''} end
+redis.call('SET',KEYS[1],next); local h=ARGV[1]..':run:'..next; local e=h..':events'; redis.call('HSET',h,'status','queued','updated_at',ARGV[4]); local m=redis.call('XADD',KEYS[4],'*','run_id',next,'job',ARGV[3]); redis.call('HSET',h,'queue_message_id',m); redis.call('XADD',e,'*','type','queued','at',ARGV[4]); return {1,next}
+LUA,
+                'block' => <<<'LUA'
+local active=redis.call('GET',KEYS[1]); if active~=ARGV[1] then return {0,active or ''} end; redis.call('HSET',KEYS[2],'status','blocked','error',ARGV[3],'updated_at',ARGV[2],'heartbeat_at',ARGV[2]); redis.call('XADD',KEYS[3],'*','type','blocked','at',ARGV[2],'error',ARGV[3]); return {1,ARGV[1]}
+LUA,
+                'retry' => <<<'LUA'
+local active=redis.call('GET',KEYS[1]); if active~=ARGV[1] then return {0,'not-active'} end; local status=redis.call('HGET',KEYS[2],'status'); local hb=tonumber(redis.call('HGET',KEYS[2],'heartbeat_at') or '0'); local up=tonumber(redis.call('HGET',KEYS[2],'updated_at') or '0'); local seen=hb>0 and hb or up; if status~='blocked' and not ((status=='running' or status=='queued') and seen<=tonumber(ARGV[3])) then return {0,status or 'missing'} end
+local old=redis.call('HGET',KEYS[2],'queue_message_id'); if old then redis.call('XACK',KEYS[4],ARGV[4],old) end; redis.call('DEL',KEYS[3]); redis.call('HSET',KEYS[2],'status','queued','updated_at',ARGV[2],'started_at','','finished_at','','current_task','','current_task_id','','current_task_index','-1','task_progress','0','progress_message','','worker_id','','heartbeat_at','0','error','','resolution','retry'); local m=redis.call('XADD',KEYS[4],'*','run_id',ARGV[1],'job',ARGV[5]); redis.call('HSET',KEYS[2],'queue_message_id',m); redis.call('XADD',KEYS[5],'*','type','retried','at',ARGV[2]); return {1,ARGV[1]}
+LUA,
+                default => throw new RedisException("Unknown script: {$name}"),
+            };
+        }
+    }
+
+    /** @param list<mixed>|null $flat @return array<string, string> */
+    function map(?array $flat): array
+    {
+        $result = [];
+        if ($flat === null) { return $result; }
+        for ($i = 0; $i + 1 < count($flat); $i += 2) { $result[(string) $flat[$i]] = (string) $flat[$i + 1]; }
+        return $result;
+    }
+
+    /** @param array<string, string|int|float> $fields @return list<string|int|float> */
+    function hset(string $key, array $fields): array
+    {
+        $command = ['HSET', $key];
+        foreach ($fields as $name => $value) { $command[] = $name; $command[] = $value; }
+        return $command;
+    }
+}
+
+namespace Pipeliner\Dispatch {
+    use Pipeliner\Definition\DefinitionCodec;
+    use Pipeliner\Definition\JobDefinition;
+    use Pipeliner\Definition\JobLoader;
+    use Pipeliner\Exception\JobAlreadyActiveException;
+    use Pipeliner\Exception\PipelinerException;
+    use Pipeliner\Redis\Keyspace;
+    use Pipeliner\Redis\RespClient;
+    use Pipeliner\Redis\Scripts;
+
+    final readonly class Dispatcher
+    {
+        public function __construct(private JobLoader $loader, private DefinitionCodec $codec, private RespClient $redis, private Scripts $scripts, private Keyspace $keys) {}
+
+        public function dispatch(string $job): string { return $this->dispatchDefinition($this->loader->load($job)); }
+
+        public function dispatchFile(string $file): string { return $this->dispatchDefinition($this->loader->loadFile($file)); }
+
+        public function dispatchDefinition(JobDefinition $job): string
+        {
+            $id = bin2hex(random_bytes(16)); $now = (int) floor(microtime(true) * 1000);
+            $reply = $this->scripts->run('dispatch', [$this->keys->active($job->name), $this->keys->run($id), $this->keys->history($job->name), $this->keys->ready(), $this->keys->events($id)], [$id, $job->name, $this->codec->encode($job), $now, count($job->tasks)]);
+            if (!is_array($reply) || count($reply) < 2) { throw new PipelinerException('Invalid dispatch response.'); }
+            if ((int) $reply[0] !== 1) {
+                $active = (string) $reply[1];
+                $status = (string) ($this->redis->command(['HGET', $this->keys->run($active), 'status']) ?? 'unknown');
+                throw new JobAlreadyActiveException($job->name, $active, $status);
+            }
+            return $id;
+        }
+
+        public function enqueueAfterCurrent(string $job): string { return $this->enqueueDefinitionAfterCurrent($this->loader->load($job)); }
+
+        public function enqueueFileAfterCurrent(string $file): string { return $this->enqueueDefinitionAfterCurrent($this->loader->loadFile($file)); }
+
+        public function enqueueDefinitionAfterCurrent(JobDefinition $job): string
+        {
+            $id = bin2hex(random_bytes(16)); $now = (int) floor(microtime(true) * 1000);
+            $this->scripts->run('enqueue', [$this->keys->active($job->name), $this->keys->waiting($job->name), $this->keys->run($id), $this->keys->history($job->name), $this->keys->ready(), $this->keys->events($id)], [$id, $job->name, $this->codec->encode($job), $now, count($job->tasks)]);
+            return $id;
+        }
+    }
+}
+
+namespace Pipeliner\Monitor {
+    use Pipeliner\Exception\PipelinerException;
+    use Pipeliner\Redis\Keyspace;
+    use Pipeliner\Redis\RespClient;
+    use function Pipeliner\Redis\map;
+
+    final readonly class RunStatus
+    {
+        /** @param array<string, string> $data */
+        public function __construct(public array $data, public string $effectiveStatus) {}
+        /** @return array<string, string> */
+        public function toArray(): array { return ['effective_status' => $this->effectiveStatus] + $this->data; }
+    }
+
+    final readonly class JobStatus
+    {
+        public function __construct(public string $jobName, public string $state, public ?string $activeRunId, public int $waitingRuns, public ?RunStatus $activeRun) {}
+        /** @return array<string, mixed> */
+        public function toArray(): array { return ['job' => $this->jobName, 'state' => $this->state, 'active_run_id' => $this->activeRunId, 'waiting_runs' => $this->waitingRuns, 'active_run' => $this->activeRun?->toArray()]; }
+    }
+
+    final readonly class Monitor
+    {
+        public function __construct(private RespClient $redis, private Keyspace $keys, private int $staleAfterSeconds) {}
+
+        public function job(string $name): JobStatus
+        {
+            if (!preg_match('/^[a-zA-Z][a-zA-Z0-9_-]*\.job$/', $name)) { throw new PipelinerException("Job name must end with .job: {$name}"); }
+            $active = $this->redis->command(['GET', $this->keys->active($name)]);
+            $waiting = (int) $this->redis->command(['LLEN', $this->keys->waiting($name)]);
+            if ($active === null) { return new JobStatus($name, 'free', null, $waiting, null); }
+            $run = $this->run((string) $active);
+            return new JobStatus($name, $run->effectiveStatus, (string) $active, $waiting, $run);
+        }
+
+        public function run(string $id): RunStatus
+        {
+            if (!preg_match('/^[a-f0-9]{32}$/', $id)) { throw new PipelinerException("Invalid run id: {$id}"); }
+            $data = map($this->redis->command(['HGETALL', $this->keys->run($id)]));
+            if ($data === []) { throw new PipelinerException("Run not found: {$id}"); }
+            $status = $data['status'] ?? 'unknown';
+            if ($status === 'running' || $status === 'queued') {
+                $seen = max((int) ($data['heartbeat_at'] ?? 0), (int) ($data['updated_at'] ?? 0));
+                if ($seen > 0 && $seen <= ((int) floor(microtime(true) * 1000) - $this->staleAfterSeconds * 1000)) { $status = 'stale'; }
+            }
+            return new RunStatus($data, $status);
+        }
+    }
+}
+
+namespace Pipeliner\Task {
+    use Pipeliner\Definition\DefinitionCodec;
+    use Pipeliner\Definition\OutputReference;
+    use Pipeliner\Exception\PipelinerException;
+    use Pipeliner\Redis\Keyspace;
+    use Pipeliner\Redis\RespClient;
+    use function Pipeliner\Redis\hset;
+    use function Pipeliner\Redis\map;
+
+    final readonly class TaskContext
+    {
+        public function __construct(private RespClient $redis, private Keyspace $keys, public string $runId, public string $taskRunId, private string $directory) {}
+        public function workDirectory(): string { return $this->directory; }
+        public function progress(int $percent, string $message = ''): void
+        {
+            $percent = max(0, min(100, $percent)); $now = (int) floor(microtime(true) * 1000);
+            $this->redis->command(hset($this->keys->run($this->runId), ['task_progress' => $percent, 'progress_message' => $message, 'updated_at' => $now]));
+            $this->redis->command(['XADD', $this->keys->events($this->runId), '*', 'type', 'progress', 'task_run_id', $this->taskRunId, 'percent', $percent, 'message', $message, 'at', $now]);
+        }
+    }
+
+    final readonly class TaskLoader
+    {
+        public function __construct(private string $directory) {}
+        public function load(string $name): callable
+        {
+            if (!preg_match('/^[a-zA-Z][a-zA-Z0-9_-]*\.task$/', $name)) { throw new PipelinerException("Task name must end with .task: {$name}"); }
+            $path = $this->directory . '/' . $name . '.php';
+            if (!is_file($path)) { throw new PipelinerException("Task file not found: {$path}"); }
+            $task = (static fn (string $__path): mixed => require $__path)($path);
+            if (!is_callable($task)) { throw new PipelinerException("Task file must return a callable: {$path}"); }
+            return $task;
+        }
+    }
+
+    final readonly class TaskExecutor
+    {
+        public function __construct(private RespClient $redis, private Keyspace $keys, private DefinitionCodec $codec, private string $runtimeDirectory) {}
+
+        public function execute(string $runId, int $index): void
+        {
+            $run = map($this->redis->command(['HGETALL', $this->keys->run($runId)]));
+            if ($run === []) { throw new PipelinerException("Run not found: {$runId}"); }
+            if ($this->redis->command(['GET', $this->keys->active($run['job'])]) !== $runId) { throw new PipelinerException('Run no longer owns the job reservation.'); }
+            $job = $this->codec->decode($run['definition']);
+            $step = $job->tasks[$index] ?? throw new PipelinerException("Task index not found: {$index}");
+            $input = $this->resolve($step->input, $runId);
+            $directory = $this->runtimeDirectory . '/' . $runId;
+            if (!is_dir($directory) && !mkdir($directory, 0770, true) && !is_dir($directory)) { throw new PipelinerException("Cannot create runtime directory: {$directory}"); }
+            $taskRunId = $runId . ':' . $index . ':' . bin2hex(random_bytes(4));
+            $context = new TaskContext($this->redis, $this->keys, $runId, $taskRunId, $directory);
+            try {
+                $result = ((new TaskLoader($job->tasksDirectory))->load($step->name))($context, $input);
+                $json = json_encode($result, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+                $this->redis->command(['HSET', $this->keys->results($runId), $step->id, $json]);
+                $this->redis->command(['XADD', $this->keys->events($runId), '*', 'type', 'task_completed', 'task', $step->name, 'task_id', $step->id, 'at', (int) floor(microtime(true) * 1000)]);
+            } catch (\Throwable $error) {
+                $message = get_class($error) . ': ' . $error->getMessage();
+                $this->redis->command(hset($this->keys->run($runId), ['error' => $message, 'updated_at' => (int) floor(microtime(true) * 1000)]));
+                throw $error;
+            }
+        }
+
+        private function resolve(mixed $value, string $runId): mixed
+        {
+            if ($value instanceof OutputReference) {
+                $parts = explode('.', $value->path); $step = array_shift($parts);
+                $json = $this->redis->command(['HGET', $this->keys->results($runId), $step]);
+                if ($json === null) { throw new PipelinerException("Result not found: {$step}"); }
+                $result = json_decode((string) $json, true, 512, JSON_THROW_ON_ERROR);
+                foreach ($parts as $part) {
+                    if (!is_array($result) || !array_key_exists($part, $result)) { throw new PipelinerException("Result path not found: {$value->path}"); }
+                    $result = $result[$part];
+                }
+                return $result;
+            }
+            if (is_array($value)) { return array_map(fn (mixed $item): mixed => $this->resolve($item, $runId), $value); }
+            return $value;
+        }
+    }
+}
+
+namespace Pipeliner\Worker {
+    use Pipeliner\Definition\DefinitionCodec;
+    use Pipeliner\Exception\PipelinerException;
+    use Pipeliner\Exception\RedisException;
+    use Pipeliner\Redis\Keyspace;
+    use Pipeliner\Redis\RespClient;
+    use Pipeliner\Redis\Scripts;
+    use function Pipeliner\Redis\hset;
+    use function Pipeliner\Redis\map;
+
+    final readonly class Worker
+    {
+        public function __construct(private RespClient $redis, private Scripts $scripts, private Keyspace $keys, private DefinitionCodec $codec, private array $config, private string $root, private string $runtimeDirectory) {}
+
+        public function run(bool $once = false): void
+        {
+            $group = (string) $this->config['group'];
+            try { $this->redis->command(['XGROUP', 'CREATE', $this->keys->ready(), $group, '0', 'MKSTREAM']); }
+            catch (RedisException $error) { if (!str_contains($error->getMessage(), 'BUSYGROUP')) { throw $error; } }
+            $consumer = (gethostname() ?: 'host') . '-' . getmypid() . '-' . bin2hex(random_bytes(3));
+            do {
+                $reply = $this->redis->command(['XREADGROUP', 'GROUP', $group, $consumer, 'COUNT', 1, 'BLOCK', (int) $this->config['block_milliseconds'], 'STREAMS', $this->keys->ready(), '>'], ((int) $this->config['block_milliseconds'] / 1000) + 2);
+                $message = $this->message($reply);
+                if ($message !== null) { $this->process($message[0], $message[1], $group, $consumer); }
+            } while (!$once);
+        }
+
+        /** @return array{string,array<string,string>}|null */
+        private function message(mixed $reply): ?array
+        {
+            if (!is_array($reply) || !isset($reply[0][1][0][0], $reply[0][1][0][1]) || !is_array($reply[0][1][0][1])) { return null; }
+            return [(string) $reply[0][1][0][0], map($reply[0][1][0][1])];
+        }
+
+        /** @param array<string,string> $message */
+        private function process(string $messageId, array $message, string $group, string $consumer): void
+        {
+            $runId = $message['run_id'] ?? ''; $jobName = $message['job'] ?? '';
+            try {
+                $run = map($this->redis->command(['HGETALL', $this->keys->run($runId)]));
+                if ($run === [] || $this->redis->command(['GET', $this->keys->active($jobName)]) !== $runId) {
+                    $this->redis->command(['XACK', $this->keys->ready(), $group, $messageId]); return;
+                }
+                $job = $this->codec->decode($run['definition']); $now = (int) floor(microtime(true) * 1000);
+                $this->redis->command(hset($this->keys->run($runId), ['status' => 'running', 'worker_id' => $consumer, 'started_at' => $run['started_at'] !== '' ? $run['started_at'] : $now, 'updated_at' => $now, 'heartbeat_at' => $now]));
+                $this->redis->command(['XADD', $this->keys->events($runId), '*', 'type', 'started', 'at', $now, 'worker_id', $consumer]);
+                foreach ($job->tasks as $index => $task) {
+                    $now = (int) floor(microtime(true) * 1000);
+                    $this->redis->command(hset($this->keys->run($runId), ['current_task' => $task->name, 'current_task_id' => $task->id, 'current_task_index' => $index, 'task_progress' => 0, 'progress_message' => '', 'updated_at' => $now, 'heartbeat_at' => $now]));
+                    $exit = $this->subprocess($runId, $index);
+                    if ($exit !== 0) {
+                        $error = (string) ($this->redis->command(['HGET', $this->keys->run($runId), 'error']) ?? "Task process exited with code {$exit}");
+                        $this->scripts->run('block', [$this->keys->active($jobName), $this->keys->run($runId), $this->keys->events($runId)], [$runId, (int) floor(microtime(true) * 1000), $error]);
+                        $this->redis->command(['XACK', $this->keys->ready(), $group, $messageId]); return;
+                    }
+                }
+                $this->scripts->run('finish', [$this->keys->active($jobName), $this->keys->waiting($jobName), $this->keys->run($runId), $this->keys->ready(), $this->keys->events($runId)], [$this->keys->root(), $runId, $jobName, (int) floor(microtime(true) * 1000), 'completed', 'completed', $group]);
+            } catch (\Throwable $error) {
+                if ($runId !== '' && $jobName !== '') {
+                    $this->scripts->run('block', [$this->keys->active($jobName), $this->keys->run($runId), $this->keys->events($runId)], [$runId, (int) floor(microtime(true) * 1000), get_class($error) . ': ' . $error->getMessage()]);
+                    $this->redis->command(['XACK', $this->keys->ready(), $group, $messageId]);
+                }
+            }
+        }
+
+        private function subprocess(string $runId, int $index): int
+        {
+            $directory = $this->runtimeDirectory . '/' . $runId;
+            if (!is_dir($directory) && !mkdir($directory, 0770, true) && !is_dir($directory)) { throw new PipelinerException("Cannot create runtime directory: {$directory}"); }
+            $null = PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null';
+            $spec = [0 => ['file', $null, 'r'], 1 => ['file', $directory . "/task-{$index}.out.log", 'a'], 2 => ['file', $directory . "/task-{$index}.err.log", 'a']];
+            $process = proc_open([PHP_BINARY, $this->root . '/bin/task-process.php', $runId, (string) $index], $spec, $pipes, $this->root);
+            if (!is_resource($process)) { throw new PipelinerException('Cannot start task process.'); }
+            $lastHeartbeat = 0; $exit = -1;
+            do {
+                $status = proc_get_status($process);
+                if (!$status['running']) { $exit = (int) $status['exitcode']; break; }
+                $now = time();
+                if ($now - $lastHeartbeat >= (int) $this->config['heartbeat_seconds']) {
+                    $ms = (int) floor(microtime(true) * 1000);
+                    $this->redis->command(hset($this->keys->run($runId), ['heartbeat_at' => $ms, 'updated_at' => $ms])); $lastHeartbeat = $now;
+                }
+                usleep(250000);
+            } while (true);
+            $closed = proc_close($process);
+            return $exit >= 0 ? $exit : $closed;
+        }
+    }
+}
+
+namespace Pipeliner\Recovery {
+    use Pipeliner\Exception\PipelinerException;
+    use Pipeliner\Monitor\Monitor;
+    use Pipeliner\Redis\Keyspace;
+    use Pipeliner\Redis\Scripts;
+
+    final readonly class Recovery
+    {
+        public function __construct(private Scripts $scripts, private Keyspace $keys, private Monitor $monitor, private string $group, private int $staleAfterSeconds) {}
+
+        public function retry(string $runId): void
+        {
+            $run = $this->monitor->run($runId); $data = $run->data;
+            if (!in_array($run->effectiveStatus, ['blocked', 'stale'], true)) { throw new PipelinerException('Only blocked or stale runs can be retried.'); }
+            $reply = $this->scripts->run('retry', [$this->keys->active($data['job']), $this->keys->run($runId), $this->keys->results($runId), $this->keys->ready(), $this->keys->events($runId)], [$runId, (int) floor(microtime(true) * 1000), (int) floor(microtime(true) * 1000) - $this->staleAfterSeconds * 1000, $this->group, $data['job']]);
+            if (!is_array($reply) || (int) $reply[0] !== 1) { throw new PipelinerException('Run cannot be retried: ' . (string) ($reply[1] ?? 'unknown')); }
+        }
+
+        public function skip(string $runId): void
+        {
+            $run = $this->monitor->run($runId); $data = $run->data;
+            if (!in_array($run->effectiveStatus, ['blocked', 'stale'], true)) { throw new PipelinerException('Only blocked or stale runs can be skipped.'); }
+            $reply = $this->scripts->run('finish', [$this->keys->active($data['job']), $this->keys->waiting($data['job']), $this->keys->run($runId), $this->keys->ready(), $this->keys->events($runId)], [$this->keys->root(), $runId, $data['job'], (int) floor(microtime(true) * 1000), 'failed', 'skipped', $this->group]);
+            if (!is_array($reply) || (int) $reply[0] !== 1) { throw new PipelinerException('Run no longer owns the job reservation.'); }
+        }
+    }
+}
+
+namespace Pipeliner {
+    use Pipeliner\Definition\DefinitionCodec;
+    use Pipeliner\Definition\JobDefinition;
+    use Pipeliner\Definition\JobLoader;
+    use Pipeliner\Definition\OutputReference;
+    use Pipeliner\Definition\TaskDefinition;
+    use Pipeliner\Dispatch\Dispatcher;
+    use Pipeliner\Exception\JobAlreadyActiveException;
+    use Pipeliner\Monitor\Monitor;
+    use Pipeliner\Recovery\Recovery;
+    use Pipeliner\Redis\Keyspace;
+    use Pipeliner\Redis\RespClient;
+    use Pipeliner\Redis\Scripts;
+    use Pipeliner\Task\TaskExecutor;
+    use Pipeliner\Task\TaskLoader;
+    use Pipeliner\Worker\Worker;
+
+    final class Application
+    {
+        private Keyspace $keys;
+        /** @param array<string,mixed> $config */
+        private function __construct(private readonly array $config) { $this->keys = new Keyspace((string) $config['redis']['prefix']); }
+        /** @param array<string,mixed> $config */
+        public static function fromConfig(array $config): self { return new self($config); }
+        public function redis(): RespClient { return new RespClient($this->config['redis']); }
+        public function dispatcher(): Dispatcher { $r = $this->redis(); return new Dispatcher(new JobLoader($this->config['paths']['jobs']), new DefinitionCodec(), $r, new Scripts($r), $this->keys); }
+        public function monitor(): Monitor { return new Monitor($this->redis(), $this->keys, (int) $this->config['worker']['stale_after_seconds']); }
+        public function worker(): Worker { $r = $this->redis(); return new Worker($r, new Scripts($r), $this->keys, new DefinitionCodec(), $this->config['worker'], PIPELINER_ROOT, $this->config['paths']['runtime']); }
+        public function taskExecutor(): TaskExecutor { return new TaskExecutor($this->redis(), $this->keys, new DefinitionCodec(), $this->config['paths']['runtime']); }
+        public function recovery(): Recovery { $r = $this->redis(); return new Recovery(new Scripts($r), $this->keys, new Monitor($r, $this->keys, (int) $this->config['worker']['stale_after_seconds']), (string) $this->config['worker']['group'], (int) $this->config['worker']['stale_after_seconds']); }
+    }
+
+    function pipeliner(): Application
+    {
+        static $instance;
+        return $instance ??= Application::fromConfig(require PIPELINER_ROOT . '/config/pipeliner.php');
+    }
+
+    /** @param list<TaskDefinition> $tasks */
+    function job(string $file, array $tasks): JobDefinition
+    {
+        $job = JobDefinition::fromFile($file, $tasks);
+        $script = $_SERVER['SCRIPT_FILENAME'] ?? '';
+        if ($script === '' || realpath($script) !== realpath($file)) { return $job; }
+        try { fwrite(STDOUT, pipeliner()->dispatcher()->dispatchDefinition($job) . PHP_EOL); exit(0); }
+        catch (JobAlreadyActiveException $error) { fwrite(STDERR, "Job '{$error->jobName}' is already active (run {$error->activeRunId}, status {$error->activeStatus})." . PHP_EOL); exit(2); }
+        catch (\Throwable $error) { fwrite(STDERR, $error->getMessage() . PHP_EOL); exit(1); }
+    }
+
+    /** @param array<string,mixed> $input */
+    function task(string $name, array $input = [], ?string $id = null): TaskDefinition { return new TaskDefinition($name, $id ?? substr($name, 0, -5), $input); }
+    function result(string $path): OutputReference { return new OutputReference($path); }
+}

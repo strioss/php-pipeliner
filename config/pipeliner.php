@@ -1,0 +1,40 @@
+<?php
+
+declare(strict_types=1);
+
+$env = static function (string $name, string $default): string {
+    $value = getenv($name);
+
+    return $value === false ? $default : $value;
+};
+
+$nullableEnv = static function (string $name): ?string {
+    $value = getenv($name);
+
+    return $value === false || $value === '' ? null : $value;
+};
+
+return [
+    'redis' => [
+        'host' => $env('PIPELINER_REDIS_HOST', '127.0.0.1'),
+        'port' => (int) $env('PIPELINER_REDIS_PORT', '6379'),
+        'username' => $nullableEnv('PIPELINER_REDIS_USERNAME'),
+        'password' => $nullableEnv('PIPELINER_REDIS_PASSWORD'),
+        'database' => (int) $env('PIPELINER_REDIS_DATABASE', '0'),
+        'tls' => filter_var($env('PIPELINER_REDIS_TLS', '0'), FILTER_VALIDATE_BOOL),
+        'connect_timeout' => (float) $env('PIPELINER_REDIS_CONNECT_TIMEOUT', '2.0'),
+        'read_timeout' => (float) $env('PIPELINER_REDIS_READ_TIMEOUT', '5.0'),
+        'prefix' => $env('PIPELINER_REDIS_PREFIX', 'pipeliner'),
+    ],
+    'paths' => [
+        'jobs' => $env('PIPELINER_JOBS_DIRECTORY', PIPELINER_ROOT . '/jobs'),
+        'lua' => PIPELINER_ROOT . '/lua',
+        'runtime' => PIPELINER_ROOT . '/var/runs',
+    ],
+    'worker' => [
+        'group' => $env('PIPELINER_WORKER_GROUP', 'pipeliner-workers'),
+        'block_milliseconds' => (int) $env('PIPELINER_WORKER_BLOCK_MS', '5000'),
+        'heartbeat_seconds' => (int) $env('PIPELINER_HEARTBEAT_SECONDS', '10'),
+        'stale_after_seconds' => (int) $env('PIPELINER_STALE_AFTER_SECONDS', '60'),
+    ],
+];
