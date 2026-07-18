@@ -375,6 +375,341 @@ unixsocketperm 770
 
 Для надёжного хранения резервирований Redis должен иметь постоянное хранилище, предпочтительно AOF. Система не снимает блокировку автоматически по TTL: это защищает от одновременного запуска тяжёлой джобы после временной потери связи.
 
+## Установка на Ubuntu Server 24.04 LTS
+
+Ниже приведён пример установки в `/opt/php-pipeliner` с отдельным системным пользователем `pipeliner` и запуском worker через `systemd`.
+
+### 1. Установка PHP 8.4
+
+Стандартный метапакет `php-cli` в Ubuntu 24.04 устанавливает PHP 8.3, а Pipeliner рассчитан на PHP 8.4. Поэтому нужен заранее подготовленный PHP 8.4 или отдельный источник пакетов.
+
+Один из распространённых вариантов — PPA Ondřej Surý. Это сторонний репозиторий, поэтому перед использованием необходимо принять его модель доверия и правила обновления:
+
+```bash
+sudo apt update
+sudo apt install -y software-properties-common ca-certificates
+sudo add-apt-repository ppa:ondrej/php
+sudo apt update
+sudo apt install -y php8.4-cli
+```
+
+Проверка:
+
+```bash
+/usr/bin/php8.4 -v
+/usr/bin/php8.4 -r 'var_export(function_exists("proc_open")); echo PHP_EOL;'
+```
+
+Ожидается PHP `8.4.x` и `true` для `proc_open()`.
+
+Если политика сервера запрещает сторонние PPA, PHP 8.4 следует установить из доверенного внутреннего репозитория, собственного пакета или подготовленного образа. Не следует заменять требуемую версию системным PHP 8.3 без отдельной проверки совместимости проекта.
+
+### 2. Установка Redis
+
+Установить Redis из репозитория Ubuntu:
+
+```bash
+sudo apt update
+sudo apt install -y redis-server redis-tools
+sudo systemctl enable --now redis-server.service
+```
+
+Проверить сервис и соединение:
+
+```bash
+sudo systemctl status redis-server.service
+redis-cli ping
+```
+
+Ожидаемый ответ:
+
+```text
+PONG
+```
+
+Для production необходимо настроить Redis persistence. Pipeliner хранит в Redis не только очередь, но и резервирование имён джоб, состояния и результаты шагов. При использовании локального Redis рекомендуется включить AOF в `/etc/redis/redis.conf`:
+
+```text
+appendonly yes
+appendfsync everysec
+```
+
+После изменения:
+
+```bash
+sudo systemctl restart redis-server.service
+redis-cli ping
+```
+
+Не открывайте TCP-порт Redis в публичную сеть. Для локальной установки используйте loopback-интерфейс или Unix socket, а для удалённого Redis — закрытую сеть, ACL и TLS.
+
+### 3. Размещение Pipeliner
+
+Создать отдельного пользователя без интерактивного входа:
+
+```bash
+sudo useradd --system \
+    --home-dir /opt/php-pipeliner \
+    --shell /usr/sbin/nologin \
+    pipeliner
+```
+
+Если пользователь уже существует, повторно создавать его не нужно.
+
+Скопировать проект:
+
+```bash
+sudo install -d -o root -g pipeliner -m 0750 /opt/php-pipeliner
+sudo cp -a /path/to/php-pipeliner/. /opt/php-pipeliner/
+```
+
+Назначить исходникам чтение для группы Pipeliner, но оставить запись только root:
+
+```bash
+sudo chown -R root:pipeliner /opt/php-pipeliner
+sudo find /opt/php-pipeliner -type d -exec chmod 0750 {} \;
+sudo find /opt/php-pipeliner -type f -exec chmod 0640 {} \;
+sudo chmod 0750 /opt/php-pipeliner/bin/pipeliner.php
+sudo chmod 0750 /opt/php-pipeliner/jobs/*.job.php
+```
+
+Отдельно создать доступную для записи runtime-директорию:
+
+```bash
+sudo install -d \
+    -o pipeliner \
+    -g pipeliner \
+    -m 0770 \
+    /opt/php-pipeliner/var/runs
+```
+
+Если job-файлы находятся вне Pipeliner, пользователь `pipeliner` должен иметь право чтения job-файлов, соседнего `tasks/` и всех родительских директорий. Запись следует выдавать только в те внешние каталоги, которые реально изменяют таски.
+
+### 4. Environment-файл worker
+
+Создать закрытый каталог конфигурации:
+
+```bash
+sudo install -d -o root -g pipeliner -m 0750 /etc/php-pipeliner
+sudo touch /etc/php-pipeliner/worker.env
+sudo chown root:pipeliner /etc/php-pipeliner/worker.env
+sudo chmod 0640 /etc/php-pipeliner/worker.env
+sudoedit /etc/php-pipeliner/worker.env
+```
+
+Пример подключения по TCP:
+
+```text
+PIPELINER_REDIS_SOCKET=
+PIPELINER_REDIS_HOST=127.0.0.1
+PIPELINER_REDIS_PORT=6379
+PIPELINER_REDIS_DATABASE=0
+PIPELINER_REDIS_PREFIX=my_site_pipeliner
+PIPELINER_JOBS_DIRECTORY=/srv/my-site/long-processes
+PIPELINER_HEARTBEAT_SECONDS=10
+PIPELINER_STALE_AFTER_SECONDS=60
+```
+
+Пример подключения через Unix socket:
+
+```text
+PIPELINER_REDIS_SOCKET=/run/redis/redis-server.sock
+PIPELINER_REDIS_PREFIX=my_site_pipeliner
+PIPELINER_JOBS_DIRECTORY=/srv/my-site/long-processes
+PIPELINER_HEARTBEAT_SECONDS=10
+PIPELINER_STALE_AFTER_SECONDS=60
+```
+
+Для socket-подключения настройте путь и `unixsocketperm 770` в Redis, затем добавьте worker в группу Redis:
+
+```bash
+sudo usermod -aG redis pipeliner
+sudo systemctl restart redis-server.service
+```
+
+После изменения членства в группах необходимо перезапустить worker. Проверить доступ можно от имени сервисного пользователя:
+
+```bash
+sudo -u pipeliner redis-cli -s /run/redis/redis-server.sock ping
+```
+
+Environment-файл `systemd` применяется только к worker. Веб-приложение, которое вызывает `dispatch*()`, должно получить те же Redis database и prefix через конфигурацию PHP-FPM или окружение сайта. Если prefix/database различаются, сайт и worker фактически будут работать с разными очередями.
+
+### 5. Сервис systemd
+
+Создать `/etc/systemd/system/php-pipeliner.service`:
+
+```ini
+[Unit]
+Description=PHP Pipeliner Worker
+Documentation=file:/opt/php-pipeliner/README.md
+Wants=network-online.target
+After=network-online.target redis-server.service
+StartLimitIntervalSec=300
+StartLimitBurst=20
+
+[Service]
+Type=simple
+User=pipeliner
+Group=pipeliner
+WorkingDirectory=/opt/php-pipeliner
+EnvironmentFile=/etc/php-pipeliner/worker.env
+ExecStart=/usr/bin/php8.4 /opt/php-pipeliner/bin/pipeliner.php worker
+
+Restart=on-failure
+RestartSec=5
+KillMode=control-group
+TimeoutStopSec=30
+UMask=0007
+NoNewPrivileges=true
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=php-pipeliner
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Значимые настройки:
+
+- `Restart=on-failure` автоматически перезапускает worker после ненулевого exit code, сигнала или аварии;
+- `RestartSec=5` предотвращает слишком частые немедленные рестарты;
+- `StartLimitBurst=20` ограничивает двадцать попыток за пять минут, после чего unit переходит в `failed`;
+- `KillMode=control-group` при остановке сервиса завершает worker и запущенные им дочерние task-процессы;
+- `UMask=0007` не позволяет создавать runtime-файлы, доступные всем пользователям;
+- `NoNewPrivileges=true` запрещает процессам приобретать новые привилегии.
+
+Проверить unit-файл и запустить сервис:
+
+```bash
+sudo systemd-analyze verify /etc/systemd/system/php-pipeliner.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now php-pipeliner.service
+sudo systemctl status php-pipeliner.service
+```
+
+После этого worker запускается автоматически при загрузке Ubuntu. Вручную держать терминал с `php bin/pipeliner.php worker` не требуется.
+
+### 6. Управление сервисом
+
+Основные команды:
+
+```bash
+sudo systemctl status php-pipeliner.service
+sudo systemctl is-active php-pipeliner.service
+sudo systemctl is-enabled php-pipeliner.service
+
+sudo systemctl restart php-pipeliner.service
+sudo systemctl stop php-pipeliner.service
+sudo systemctl start php-pipeliner.service
+```
+
+Просмотр последних сообщений и наблюдение в реальном времени:
+
+```bash
+sudo journalctl -u php-pipeliner.service -n 100 --no-pager
+sudo journalctl -u php-pipeliner.service -f
+sudo journalctl -u php-pipeliner.service --since "1 hour ago"
+```
+
+Количество автоматических рестартов и результат последнего запуска:
+
+```bash
+sudo systemctl show php-pipeliner.service \
+    -p NRestarts \
+    -p Result \
+    -p ExecMainStatus
+```
+
+stdout/stderr самого worker попадает в journal. stdout/stderr каждого таска хранится отдельно:
+
+```text
+/opt/php-pipeliner/var/runs/<run-id>/task-N.out.log
+/opt/php-pipeliner/var/runs/<run-id>/task-N.err.log
+```
+
+### 7. Что происходит при падении
+
+Если основной worker завершается аварийно, `systemd` запускает новый процесс через пять секунд. При этом Pipeliner намеренно не освобождает активную джобу автоматически: Redis-резервирование защищает от одновременного запуска второго экземпляра тяжёлой операции.
+
+Следствие: перезапуск worker и восстановление прерванной джобы — разные операции.
+
+После превышения `PIPELINER_STALE_AFTER_SECONDS` прерванный запуск отображается как `stale`. Программист или администратор должен явно решить, что делать:
+
+```bash
+sudo -u pipeliner bash -c '
+set -a
+. /etc/php-pipeliner/worker.env
+set +a
+exec /usr/bin/php8.4 /opt/php-pipeliner/bin/pipeliner.php run-status <run-id>
+'
+```
+
+Полностью повторить конвейер:
+
+```bash
+sudo -u pipeliner bash -c '
+set -a
+. /etc/php-pipeliner/worker.env
+set +a
+exec /usr/bin/php8.4 /opt/php-pipeliner/bin/pipeliner.php blocked:retry <run-id>
+'
+```
+
+Либо пометить запуск неуспешным, освободить джобу и перейти к следующему явно отложенному запуску:
+
+```bash
+sudo -u pipeliner bash -c '
+set -a
+. /etc/php-pipeliner/worker.env
+set +a
+exec /usr/bin/php8.4 /opt/php-pipeliner/bin/pipeliner.php blocked:skip <run-id>
+'
+```
+
+Перед ручным `restart` или обновлением Pipeliner рекомендуется проверить, нет ли выполняющихся многочасовых джоб. Остановка сервиса прервёт дочерние таски, а их запуски затем потребуют явного retry или skip.
+
+Если worker падает чаще двадцати раз за пять минут, `systemd` остановит автоматические попытки и покажет состояние `failed`. После устранения причины:
+
+```bash
+sudo systemctl reset-failed php-pipeliner.service
+sudo systemctl start php-pipeliner.service
+sudo systemctl status php-pipeliner.service
+```
+
+Для внешнего мониторинга следует контролировать как минимум:
+
+- результат `systemctl is-active php-pipeliner.service`;
+- рост `NRestarts`;
+- записи уровня error в journal;
+- джобы в состояниях `blocked` и `stale`;
+- свободное место в `/opt/php-pipeliner/var` и Redis;
+- доступность Redis через `redis-cli ping` или `redis-cli -s <socket> ping`.
+
+Сам `systemd` перезапускает процесс, но не отправляет уведомления. Для оповещений подключите существующую систему мониторинга либо отдельный `OnFailure=` unit.
+
+### 8. Обновление unit-файла или кода
+
+После изменения unit-файла:
+
+```bash
+sudo systemd-analyze verify /etc/systemd/system/php-pipeliner.service
+sudo systemctl daemon-reload
+sudo systemctl restart php-pipeliner.service
+```
+
+После обновления PHP-кода сначала выполнить проверки:
+
+```bash
+cd /opt/php-pipeliner
+/usr/bin/php8.4 -d zend.assertions=1 -d assert.exception=1 tests/run.php
+```
+
+Затем проверить состояние активных джоб и только после этого перезапускать worker.
+
+Справочные материалы: [пакет PHP CLI в Ubuntu 24.04](https://packages.ubuntu.com/noble/php-cli), [PPA PHP](https://launchpad.net/~ondrej/+archive/ubuntu/php), [установка Redis на Ubuntu/Debian](https://redis.io/docs/latest/operate/oss_and_stack/install/archive/install-redis/install-redis-on-linux/), [управление systemd unit-файлами в Ubuntu](https://documentation.ubuntu.com/server/explanation/software/changing-package-files/), [journalctl](https://www.freedesktop.org/software/systemd/man/latest/journalctl.html).
+
 ## Тесты
 
 ```bash
