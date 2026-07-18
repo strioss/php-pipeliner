@@ -9,6 +9,7 @@ namespace Pipeliner\Exception {
 
     final class JobAlreadyActiveException extends PipelinerException
     {
+        /** Создаёт ошибку повторного запуска и сохраняет сведения об уже активном экземпляре. */
         public function __construct(
             public readonly string $jobName,
             public readonly string $activeRunId,
@@ -26,9 +27,14 @@ namespace Pipeliner\Definition {
     {
         public string $tasksDirectory;
 
-        /** @param list<TaskDefinition> $tasks */
+        /**
+         * Создаёт проверенное описание джобы и определяет директорию её атомарных тасков.
+         *
+         * @param list<TaskDefinition> $tasks
+         */
         public function __construct(public string $name, public string $file, public array $tasks, ?string $tasksDirectory = null)
         {
+            // Разрешает имя из латинских букв, цифр, _ и -, начинающееся с буквы и оканчивающееся на .job.
             if (!preg_match('/^[a-zA-Z][a-zA-Z0-9_-]*\.job$/', $name)) {
                 throw new PipelinerException("Job name must end with .job: {$name}");
             }
@@ -53,7 +59,11 @@ namespace Pipeliner\Definition {
             $this->tasksDirectory = $directory;
         }
 
-        /** @param list<TaskDefinition> $tasks */
+        /**
+         * Строит определение джобы из пути *.job.php и списка её шагов.
+         *
+         * @param list<TaskDefinition> $tasks
+         */
         public static function fromFile(string $file, array $tasks): self
         {
             $basename = basename($file);
@@ -66,20 +76,25 @@ namespace Pipeliner\Definition {
 
     final class DefinitionCodec
     {
+        /** Сериализует проверенное определение джобы в JSON-снимок для хранения в Redis. */
         public function encode(JobDefinition $job): string
         {
+            // Arrow-функция преобразует каждый объект TaskDefinition в сериализуемый массив шага.
+            $tasks = array_map(fn (TaskDefinition $task): array => [
+                'name' => $task->name,
+                'id' => $task->id,
+                'input' => $this->encodeValue($task->input),
+            ], $job->tasks);
+
             return json_encode([
                 'name' => $job->name,
                 'file' => $job->file,
                 'tasks_directory' => $job->tasksDirectory,
-                'tasks' => array_map(fn (TaskDefinition $task): array => [
-                    'name' => $task->name,
-                    'id' => $task->id,
-                    'input' => $this->encodeValue($task->input),
-                ], $job->tasks),
+                'tasks' => $tasks,
             ], JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
         }
 
+        /** Восстанавливает определение джобы из сохранённого JSON-снимка. */
         public function decode(string $json): JobDefinition
         {
             $data = json_decode($json, true, 512, JSON_THROW_ON_ERROR);
@@ -105,12 +120,14 @@ namespace Pipeliner\Definition {
             );
         }
 
+        /** Рекурсивно преобразует ссылки result() во внутреннее JSON-представление. */
         private function encodeValue(mixed $value): mixed
         {
             if ($value instanceof OutputReference) {
                 return ['$pipeliner_result' => $value->path];
             }
             if (is_array($value)) {
+                // Arrow-функция рекурсивно кодирует каждый элемент вложенного массива входов.
                 return array_map(fn (mixed $item): mixed => $this->encodeValue($item), $value);
             }
             if (is_object($value) || is_resource($value)) {
@@ -119,12 +136,14 @@ namespace Pipeliner\Definition {
             return $value;
         }
 
+        /** Рекурсивно восстанавливает объекты OutputReference из JSON-представления. */
         private function decodeValue(mixed $value): mixed
         {
             if (is_array($value) && count($value) === 1 && isset($value['$pipeliner_result'])) {
                 return new OutputReference((string) $value['$pipeliner_result']);
             }
             if (is_array($value)) {
+                // Arrow-функция рекурсивно декодирует каждый элемент вложенного массива входов.
                 return array_map(fn (mixed $item): mixed => $this->decodeValue($item), $value);
             }
             return $value;
@@ -133,16 +152,20 @@ namespace Pipeliner\Definition {
 
     final readonly class JobLoader
     {
+        /** Создаёт загрузчик с необязательной директорией джоб по умолчанию. */
         public function __construct(private string $directory) {}
 
+        /** Загружает джобу с суффиксом .job из директории по умолчанию. */
         public function load(string $name): JobDefinition
         {
+            // Разрешает имя из латинских букв, цифр, _ и -, начинающееся с буквы и оканчивающееся на .job.
             if (!preg_match('/^[a-zA-Z][a-zA-Z0-9_-]*\.job$/', $name)) {
                 throw new PipelinerException("Job name must end with .job: {$name}");
             }
             return $this->loadFile($this->directory . '/' . $name . '.php');
         }
 
+        /** Загружает и проверяет job-файл по произвольному явно указанному пути. */
         public function loadFile(string $file): JobDefinition
         {
             $path = realpath($file);
@@ -152,6 +175,7 @@ namespace Pipeliner\Definition {
             if (!str_ends_with(basename($path), '.job.php')) {
                 throw new PipelinerException("Job filename must end with .job.php: {$path}");
             }
+            // Немедленно вызываемая arrow-функция подключает job-файл в изолированной локальной области видимости.
             $definition = (static fn (string $__path): mixed => require $__path)($path);
             if (!$definition instanceof JobDefinition) {
                 throw new PipelinerException("Job file must return JobDefinition: {$path}");
@@ -168,19 +192,29 @@ namespace Pipeliner\Redis {
     {
         private string $root;
 
+        /** Создаёт единый Redis hash tag из настроенного префикса ключей. */
         public function __construct(string $prefix)
         {
+            // Заменяет все символы, кроме латинских букв, цифр, _ и -, чтобы префикс был безопасной частью Redis-ключа.
             $safe = preg_replace('/[^a-zA-Z0-9_-]/', '_', $prefix) ?: 'pipeliner';
             $this->root = '{' . $safe . '}';
         }
 
+        /** Возвращает корневой префикс всех ключей Pipeliner. */
         public function root(): string { return $this->root; }
+        /** Возвращает ключ Redis Stream готовых запусков. */
         public function ready(): string { return $this->root . ':runs:ready'; }
+        /** Возвращает ключ активного запуска указанной джобы. */
         public function active(string $job): string { return $this->root . ':job:' . $job . ':active'; }
+        /** Возвращает ключ списка явно отложенных запусков джобы. */
         public function waiting(string $job): string { return $this->root . ':job:' . $job . ':waiting'; }
+        /** Возвращает ключ истории запусков указанной джобы. */
         public function history(string $job): string { return $this->root . ':job:' . $job . ':history'; }
+        /** Возвращает ключ Hash с состоянием конкретного запуска. */
         public function run(string $id): string { return $this->root . ':run:' . $id; }
+        /** Возвращает ключ Hash с результатами шагов запуска. */
         public function results(string $id): string { return $this->root . ':run:' . $id . ':results'; }
+        /** Возвращает ключ Stream с событиями и прогрессом запуска. */
         public function events(string $id): string { return $this->root . ':run:' . $id . ':events'; }
     }
 
@@ -189,10 +223,18 @@ namespace Pipeliner\Redis {
         /** @var resource|null */
         private $socket = null;
 
-        /** @param array<string, mixed> $config */
+        /**
+         * Создаёт минимальный RESP-клиент с настройками соединения Redis.
+         *
+         * @param array<string, mixed> $config
+         */
         public function __construct(private readonly array $config) {}
 
-        /** @param list<string|int|float> $parts */
+        /**
+         * Кодирует, отправляет Redis-команду и возвращает разобранный RESP-ответ.
+         *
+         * @param list<string|int|float> $parts
+         */
         public function command(array $parts, ?float $timeout = null): mixed
         {
             $this->connect();
@@ -214,12 +256,14 @@ namespace Pipeliner\Redis {
             return $this->reply();
         }
 
+        /** Закрывает текущее сетевое соединение с Redis. */
         public function close(): void
         {
             if (is_resource($this->socket)) { fclose($this->socket); }
             $this->socket = null;
         }
 
+        /** Лениво открывает соединение и выполняет AUTH/SELECT при необходимости. */
         private function connect(): void
         {
             if (is_resource($this->socket)) { return; }
@@ -243,6 +287,7 @@ namespace Pipeliner\Redis {
             }
         }
 
+        /** Разбирает один RESP2/поддерживаемый RESP3-ответ по его префиксу. */
         private function reply(): mixed
         {
             return match ($this->bytes(1)) {
@@ -258,6 +303,7 @@ namespace Pipeliner\Redis {
             };
         }
 
+        /** Читает bulk string Redis, включая null-значение. */
         private function bulk(): ?string
         {
             $length = (int) $this->line();
@@ -267,7 +313,7 @@ namespace Pipeliner\Redis {
             return $value;
         }
 
-        /** @return list<mixed>|null */
+        /** @return list<mixed>|null Читает массив Redis и рекурсивно разбирает его элементы. */
         private function arrayReply(): ?array
         {
             $count = (int) $this->line();
@@ -277,8 +323,10 @@ namespace Pipeliner\Redis {
             return $items;
         }
 
+        /** Читает RESP3 null и возвращает PHP null. */
         private function nullReply(): null { $this->line(); return null; }
 
+        /** Читает строку Redis до CRLF и удаляет завершающие байты. */
         private function line(): string
         {
             $line = fgets($this->socket);
@@ -286,6 +334,7 @@ namespace Pipeliner\Redis {
             return substr($line, 0, -2);
         }
 
+        /** Читает из сокета точное количество байтов. */
         private function bytes(int $length): string
         {
             $result = '';
@@ -297,6 +346,7 @@ namespace Pipeliner\Redis {
             return $result;
         }
 
+        /** Закрывает повреждённое соединение и выбрасывает понятную ошибку чтения. */
         private function readFailure(): never
         {
             $meta = is_resource($this->socket) ? stream_get_meta_data($this->socket) : [];
@@ -304,6 +354,7 @@ namespace Pipeliner\Redis {
             throw new RedisException(($meta['timed_out'] ?? false) ? 'Redis read timed out.' : 'Redis connection closed.');
         }
 
+        /** Устанавливает тайм-аут чтения сокета в секундах и микросекундах. */
         private function timeout(float $timeout): void
         {
             $seconds = (int) floor($timeout);
@@ -313,14 +364,21 @@ namespace Pipeliner\Redis {
 
     final readonly class Scripts
     {
+        /** Создаёт исполнитель атомарных Lua-переходов поверх Redis-клиента. */
         public function __construct(private RespClient $redis) {}
 
-        /** @param list<string> $keys @param list<string|int|float> $args */
+        /**
+         * Выполняет именованный Lua-скрипт с переданными ключами и аргументами.
+         *
+         * @param list<string> $keys
+         * @param list<string|int|float> $args
+         */
         public function run(string $name, array $keys, array $args = []): mixed
         {
             return $this->redis->command(['EVAL', $this->source($name), count($keys), ...$keys, ...$args]);
         }
 
+        /** Возвращает исходный код Lua для требуемого атомарного перехода состояния. */
         private function source(string $name): string
         {
             return match ($name) {
@@ -351,7 +409,12 @@ LUA,
         }
     }
 
-    /** @param list<mixed>|null $flat @return array<string, string> */
+    /**
+     * Преобразует плоский RESP-массив Redis вида key, value в ассоциативный PHP-массив.
+     *
+     * @param list<mixed>|null $flat
+     * @return array<string, string>
+     */
     function map(?array $flat): array
     {
         $result = [];
@@ -360,7 +423,12 @@ LUA,
         return $result;
     }
 
-    /** @param array<string, string|int|float> $fields @return list<string|int|float> */
+    /**
+     * Собирает аргументы команды HSET из ассоциативного массива полей.
+     *
+     * @param array<string, string|int|float> $fields
+     * @return list<string|int|float>
+     */
     function hset(string $key, array $fields): array
     {
         $command = ['HSET', $key];
@@ -381,12 +449,16 @@ namespace Pipeliner\Dispatch {
 
     final readonly class Dispatcher
     {
+        /** Создаёт сервис постановки джоб с атомарными Redis-переходами. */
         public function __construct(private JobLoader $loader, private DefinitionCodec $codec, private RespClient $redis, private Scripts $scripts, private Keyspace $keys) {}
 
+        /** Загружает джобу из директории по умолчанию и ставит её в очередь без разрешения дубля. */
         public function dispatch(string $job): string { return $this->dispatchDefinition($this->loader->load($job)); }
 
+        /** Загружает job-файл по явному пути и ставит его в очередь без разрешения дубля. */
         public function dispatchFile(string $file): string { return $this->dispatchDefinition($this->loader->loadFile($file)); }
 
+        /** Атомарно резервирует имя джобы, создаёт запуск и возвращает новый run_id. */
         public function dispatchDefinition(JobDefinition $job): string
         {
             $id = bin2hex(random_bytes(16)); $now = (int) floor(microtime(true) * 1000);
@@ -400,10 +472,13 @@ namespace Pipeliner\Dispatch {
             return $id;
         }
 
+        /** Явно ставит повтор джобы из директории по умолчанию после активного запуска. */
         public function enqueueAfterCurrent(string $job): string { return $this->enqueueDefinitionAfterCurrent($this->loader->load($job)); }
 
+        /** Явно ставит повтор job-файла по указанному пути после активного запуска. */
         public function enqueueFileAfterCurrent(string $file): string { return $this->enqueueDefinitionAfterCurrent($this->loader->loadFile($file)); }
 
+        /** Создаёт ожидающий запуск либо сразу активирует его, если джоба свободна. */
         public function enqueueDefinitionAfterCurrent(JobDefinition $job): string
         {
             $id = bin2hex(random_bytes(16)); $now = (int) floor(microtime(true) * 1000);
@@ -421,25 +496,33 @@ namespace Pipeliner\Monitor {
 
     final readonly class RunStatus
     {
-        /** @param array<string, string> $data */
+        /**
+         * Хранит исходные поля запуска и его вычисленное состояние, включая stale.
+         *
+         * @param array<string, string> $data
+         */
         public function __construct(public array $data, public string $effectiveStatus) {}
-        /** @return array<string, string> */
+        /** @return array<string, string> Возвращает поля запуска вместе с effective_status. */
         public function toArray(): array { return ['effective_status' => $this->effectiveStatus] + $this->data; }
     }
 
     final readonly class JobStatus
     {
+        /** Создаёт снимок доступности джобы, активного запуска и длины явной очереди. */
         public function __construct(public string $jobName, public string $state, public ?string $activeRunId, public int $waitingRuns, public ?RunStatus $activeRun) {}
-        /** @return array<string, mixed> */
+        /** @return array<string, mixed> Возвращает состояние джобы в форме для JSON-ответа. */
         public function toArray(): array { return ['job' => $this->jobName, 'state' => $this->state, 'active_run_id' => $this->activeRunId, 'waiting_runs' => $this->waitingRuns, 'active_run' => $this->activeRun?->toArray()]; }
     }
 
     final readonly class Monitor
     {
+        /** Создаёт сервис чтения состояния с настроенным порогом stale. */
         public function __construct(private RespClient $redis, private Keyspace $keys, private int $staleAfterSeconds) {}
 
+        /** Возвращает свободное или активное состояние джобы вместе с текущим запуском. */
         public function job(string $name): JobStatus
         {
+            // Разрешает имя из латинских букв, цифр, _ и -, начинающееся с буквы и оканчивающееся на .job.
             if (!preg_match('/^[a-zA-Z][a-zA-Z0-9_-]*\.job$/', $name)) { throw new PipelinerException("Job name must end with .job: {$name}"); }
             $active = $this->redis->command(['GET', $this->keys->active($name)]);
             $waiting = (int) $this->redis->command(['LLEN', $this->keys->waiting($name)]);
@@ -448,8 +531,10 @@ namespace Pipeliner\Monitor {
             return new JobStatus($name, $run->effectiveStatus, (string) $active, $waiting, $run);
         }
 
+        /** Возвращает состояние запуска и вычисляет stale по heartbeat/updated_at. */
         public function run(string $id): RunStatus
         {
+            // Разрешает ровно 32 строчные шестнадцатеричные цифры — формат run_id из random_bytes(16).
             if (!preg_match('/^[a-f0-9]{32}$/', $id)) { throw new PipelinerException("Invalid run id: {$id}"); }
             $data = map($this->redis->command(['HGETALL', $this->keys->run($id)]));
             if ($data === []) { throw new PipelinerException("Run not found: {$id}"); }
@@ -474,8 +559,11 @@ namespace Pipeliner\Task {
 
     final readonly class TaskContext
     {
+        /** Создаёт контекст конкретной попытки таска с Redis и рабочей директорией. */
         public function __construct(private RespClient $redis, private Keyspace $keys, public string $runId, public string $taskRunId, private string $directory) {}
+        /** Возвращает изолированную рабочую директорию текущего запуска. */
         public function workDirectory(): string { return $this->directory; }
+        /** Сохраняет процент и сообщение прогресса в состоянии и потоке событий запуска. */
         public function progress(int $percent, string $message = ''): void
         {
             $percent = max(0, min(100, $percent)); $now = (int) floor(microtime(true) * 1000);
@@ -486,12 +574,16 @@ namespace Pipeliner\Task {
 
     final readonly class TaskLoader
     {
+        /** Создаёт загрузчик атомарных тасков из директории конкретной джобы. */
         public function __construct(private string $directory) {}
+        /** Загружает *.task.php по безопасному имени и проверяет, что файл вернул callable. */
         public function load(string $name): callable
         {
+            // Разрешает имя из латинских букв, цифр, _ и -, начинающееся с буквы и оканчивающееся на .task.
             if (!preg_match('/^[a-zA-Z][a-zA-Z0-9_-]*\.task$/', $name)) { throw new PipelinerException("Task name must end with .task: {$name}"); }
             $path = $this->directory . '/' . $name . '.php';
             if (!is_file($path)) { throw new PipelinerException("Task file not found: {$path}"); }
+            // Немедленно вызываемая arrow-функция подключает task-файл в изолированной локальной области видимости.
             $task = (static fn (string $__path): mixed => require $__path)($path);
             if (!is_callable($task)) { throw new PipelinerException("Task file must return a callable: {$path}"); }
             return $task;
@@ -500,8 +592,10 @@ namespace Pipeliner\Task {
 
     final readonly class TaskExecutor
     {
+        /** Создаёт исполнитель одного шага сохранённого запуска. */
         public function __construct(private RespClient $redis, private Keyspace $keys, private DefinitionCodec $codec, private string $runtimeDirectory) {}
 
+        /** Загружает входы шага, выполняет таск и сохраняет его JSON-результат либо ошибку. */
         public function execute(string $runId, int $index): void
         {
             $run = map($this->redis->command(['HGETALL', $this->keys->run($runId)]));
@@ -526,6 +620,7 @@ namespace Pipeliner\Task {
             }
         }
 
+        /** Рекурсивно заменяет result()-ссылки фактическими значениями предыдущих шагов. */
         private function resolve(mixed $value, string $runId): mixed
         {
             if ($value instanceof OutputReference) {
@@ -539,7 +634,10 @@ namespace Pipeliner\Task {
                 }
                 return $result;
             }
-            if (is_array($value)) { return array_map(fn (mixed $item): mixed => $this->resolve($item, $runId), $value); }
+            if (is_array($value)) {
+                // Arrow-функция рекурсивно разрешает ссылки в каждом элементе входного массива.
+                return array_map(fn (mixed $item): mixed => $this->resolve($item, $runId), $value);
+            }
             return $value;
         }
     }
@@ -557,8 +655,10 @@ namespace Pipeliner\Worker {
 
     final readonly class Worker
     {
+        /** Создаёт worker с Redis, кодеком определений и настройками дочерних процессов. */
         public function __construct(private RespClient $redis, private Scripts $scripts, private Keyspace $keys, private DefinitionCodec $codec, private array $config, private string $root, private string $runtimeDirectory) {}
 
+        /** Читает готовые запуски из consumer group и обрабатывает их постоянно либо один раз. */
         public function run(bool $once = false): void
         {
             $group = (string) $this->config['group'];
@@ -572,14 +672,18 @@ namespace Pipeliner\Worker {
             } while (!$once);
         }
 
-        /** @return array{string,array<string,string>}|null */
+        /** @return array{string,array<string,string>}|null Извлекает id и поля первого сообщения из ответа XREADGROUP. */
         private function message(mixed $reply): ?array
         {
             if (!is_array($reply) || !isset($reply[0][1][0][0], $reply[0][1][0][1]) || !is_array($reply[0][1][0][1])) { return null; }
             return [(string) $reply[0][1][0][0], map($reply[0][1][0][1])];
         }
 
-        /** @param array<string,string> $message */
+        /**
+         * Выполняет все шаги одного запуска, обновляя состояние и освобождая либо блокируя джобу.
+         *
+         * @param array<string,string> $message
+         */
         private function process(string $messageId, array $message, string $group, string $consumer): void
         {
             $runId = $message['run_id'] ?? ''; $jobName = $message['job'] ?? '';
@@ -610,6 +714,7 @@ namespace Pipeliner\Worker {
             }
         }
 
+        /** Запускает один таск в отдельном PHP-процессе и поддерживает heartbeat до его завершения. */
         private function subprocess(string $runId, int $index): int
         {
             $directory = $this->runtimeDirectory . '/' . $runId;
@@ -643,8 +748,10 @@ namespace Pipeliner\Recovery {
 
     final readonly class Recovery
     {
+        /** Создаёт сервис ручного разрешения blocked и stale-запусков. */
         public function __construct(private Scripts $scripts, private Keyspace $keys, private Monitor $monitor, private string $group, private int $staleAfterSeconds) {}
 
+        /** Полностью повторяет активный blocked/stale-запуск, сохраняя резервирование джобы. */
         public function retry(string $runId): void
         {
             $run = $this->monitor->run($runId); $data = $run->data;
@@ -653,6 +760,7 @@ namespace Pipeliner\Recovery {
             if (!is_array($reply) || (int) $reply[0] !== 1) { throw new PipelinerException('Run cannot be retried: ' . (string) ($reply[1] ?? 'unknown')); }
         }
 
+        /** Помечает blocked/stale-запуск пропущенным и активирует следующий либо освобождает джобу. */
         public function skip(string $runId): void
         {
             $run = $this->monitor->run($runId); $data = $run->data;
@@ -683,25 +791,40 @@ namespace Pipeliner {
     final class Application
     {
         private Keyspace $keys;
-        /** @param array<string,mixed> $config */
+        /**
+         * Собирает корневой объект приложения из проверенной конфигурации.
+         *
+         * @param array<string,mixed> $config
+         */
         private function __construct(private readonly array $config) { $this->keys = new Keyspace((string) $config['redis']['prefix']); }
-        /** @param array<string,mixed> $config */
+        /** @param array<string,mixed> $config Создаёт отдельный экземпляр Pipeliner с указанной конфигурацией. */
         public static function fromConfig(array $config): self { return new self($config); }
+        /** Создаёт новое независимое соединение с Redis. */
         public function redis(): RespClient { return new RespClient($this->config['redis']); }
+        /** Создаёт сервис постановки и явного отложенного запуска джоб. */
         public function dispatcher(): Dispatcher { $r = $this->redis(); return new Dispatcher(new JobLoader($this->config['paths']['jobs']), new DefinitionCodec(), $r, new Scripts($r), $this->keys); }
+        /** Создаёт сервис чтения состояния джоб и запусков. */
         public function monitor(): Monitor { return new Monitor($this->redis(), $this->keys, (int) $this->config['worker']['stale_after_seconds']); }
+        /** Создаёт worker для чтения Redis Stream и управления тасками. */
         public function worker(): Worker { $r = $this->redis(); return new Worker($r, new Scripts($r), $this->keys, new DefinitionCodec(), $this->config['worker'], PIPELINER_ROOT, $this->config['paths']['runtime']); }
+        /** Создаёт исполнитель одного таска для внутреннего дочернего процесса. */
         public function taskExecutor(): TaskExecutor { return new TaskExecutor($this->redis(), $this->keys, new DefinitionCodec(), $this->config['paths']['runtime']); }
+        /** Создаёт сервис явного retry/skip для blocked и stale-запусков. */
         public function recovery(): Recovery { $r = $this->redis(); return new Recovery(new Scripts($r), $this->keys, new Monitor($r, $this->keys, (int) $this->config['worker']['stale_after_seconds']), (string) $this->config['worker']['group'], (int) $this->config['worker']['stale_after_seconds']); }
     }
 
+    /** Возвращает единый лениво созданный экземпляр Pipeliner для текущего PHP-процесса. */
     function pipeliner(): Application
     {
         static $instance;
         return $instance ??= Application::fromConfig(require PIPELINER_ROOT . '/config/pipeliner.php');
     }
 
-    /** @param list<TaskDefinition> $tasks */
+    /**
+     * Создаёт описание job-файла, а при прямом CLI-запуске сразу ставит его в Redis.
+     *
+     * @param list<TaskDefinition> $tasks
+     */
     function job(string $file, array $tasks): JobDefinition
     {
         $job = JobDefinition::fromFile($file, $tasks);
@@ -712,7 +835,12 @@ namespace Pipeliner {
         catch (\Throwable $error) { fwrite(STDERR, $error->getMessage() . PHP_EOL); exit(1); }
     }
 
-    /** @param array<string,mixed> $input */
+    /**
+     * Создаёт декларативный шаг джобы с именем *.task и входными параметрами.
+     *
+     * @param array<string,mixed> $input
+     */
     function task(string $name, array $input = [], ?string $id = null): TaskDefinition { return new TaskDefinition($name, $id ?? substr($name, 0, -5), $input); }
+    /** Создаёт ссылку на результат предыдущего шага для последующего разрешения worker'ом. */
     function result(string $path): OutputReference { return new OutputReference($path); }
 }

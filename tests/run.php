@@ -10,11 +10,15 @@ use Pipeliner\Definition\OutputReference;
 use Pipeliner\Definition\TaskDefinition;
 
 $tests = [];
+
+/** Регистрирует тестовый сценарий во встроенном минимальном test runner. */
 $test = static function (string $name, callable $callback) use (&$tests): void {
     $tests[$name] = $callback;
 };
 
-$test('definition codec preserves tasks and result references', static function (): void {
+$test('definition codec preserves tasks and result references',
+/** Проверяет сериализацию определения джобы и ссылок на результаты. */
+static function (): void {
     $codec = new DefinitionCodec();
     $job = new JobDefinition('sample.job', __FILE__, [
         new TaskDefinition('first.task', 'first', ['value' => 42]),
@@ -28,7 +32,9 @@ $test('definition codec preserves tasks and result references', static function 
     assert($decoded->tasksDirectory === realpath(dirname(__DIR__) . '/jobs/tasks'));
 });
 
-$test('job file can be loaded without dispatching', static function (): void {
+$test('job file can be loaded without dispatching',
+/** Проверяет, что подключение job-файла возвращает описание и не запускает его. */
+static function (): void {
     $job = require dirname(__DIR__) . '/jobs/getsite.job.php';
     assert($job instanceof JobDefinition);
     assert($job->name === 'getsite.job');

@@ -2,12 +2,14 @@
 
 declare(strict_types=1);
 
+/** Читает обязательную строковую настройку окружения или возвращает значение по умолчанию. */
 $env = static function (string $name, string $default): string {
     $value = getenv($name);
 
     return $value === false ? $default : $value;
 };
 
+/** Читает необязательную строковую настройку окружения, преобразуя пустое значение в null. */
 $nullableEnv = static function (string $name): ?string {
     $value = getenv($name);
 

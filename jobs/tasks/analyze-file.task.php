@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use Pipeliner\Task\TaskContext;
 
+/** Анализирует локальный файл и возвращает его размер, число строк и SHA-256. */
 return static function (TaskContext $context, array $input): array {
     $path = (string) ($input['file'] ?? '');
     if ($path === '' || !is_file($path)) {

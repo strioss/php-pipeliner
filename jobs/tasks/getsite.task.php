@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use Pipeliner\Task\TaskContext;
 
+/** Скачивает URL в рабочую директорию запуска и возвращает путь к созданному файлу. */
 return static function (TaskContext $context, array $input): array {
     $url = (string) ($input['url'] ?? '');
     $timeout = max(1, (int) ($input['timeout'] ?? 60));
