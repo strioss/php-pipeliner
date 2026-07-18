@@ -8,9 +8,12 @@ use Pipeliner\Application;
 use Pipeliner\Definition\JobDefinition;
 use Pipeliner\Definition\TaskDefinition;
 use Pipeliner\Exception\JobAlreadyActiveException;
+use Pipeliner\Exception\PipelinerException;
+use Pipeliner\Redis\Keyspace;
 
 putenv('PIPELINER_CANCEL_POLL_MS=50');
 putenv('PIPELINER_CANCEL_GRACE_SECONDS=0');
+putenv('PIPELINER_CLEANUP_DELAY_HOURS=0');
 
 $config = require dirname(__DIR__) . '/config/pipeliner.php';
 $app = Application::fromConfig($config);
@@ -150,3 +153,68 @@ $app->cancellation()->cancelRun($waitingAfterCancellation, 'clean up promoted ru
 assert($app->monitor()->job('cancellable.job')->state === 'free');
 
 echo "PASS running task is stopped, cancelled and can be dispatched again" . PHP_EOL;
+
+$keys = new Keyspace((string) $config['redis']['prefix']);
+$redis = $app->redis();
+assert((int) $redis->command(['EXISTS', $keys->legacyHistory('selftest.job')]) === 0);
+assert((int) $redis->command(['XLEN', $keys->ready()]) === 0);
+
+$protectedRun = $app->dispatcher()->dispatchFile($cancellableJobFile);
+$dryRun = $app->cleanup()->run(true, false, 0, 10, 100);
+assert($dryRun->status === 'dry_run');
+assert($dryRun->dueRuns >= 1);
+assert($app->monitor()->run($protectedRun)->effectiveStatus === 'queued');
+$app->cancellation()->cancelRun($protectedRun, 'cleanup test');
+
+$redis->command(['ZREM', $keys->cleanup(), $queuedAgain]);
+$redis->command(['ZADD', $keys->legacyHistory('cancellable.job'), (int) floor(microtime(true) * 1000), $queuedAgain]);
+$redis->command(['XADD', $keys->ready(), '*', 'run_id', $queuedAgain, 'job', 'cancellable.job']);
+$cleanup = $app->cleanup()->run(false, true, 0, 10, 100);
+assert($cleanup->status === 'completed');
+assert($cleanup->deletedRuns >= 1);
+assert($cleanup->legacyIndexedRuns >= 1);
+assert($cleanup->legacyHistoryKeys >= 1);
+assert($cleanup->legacyQueueEntries >= 1);
+assert($cleanup->runtimeDirectoriesDeleted >= 1);
+assert($cleanup->runtimeDirectoriesFailed === 0);
+assert($cleanup->runtimePending === 0);
+assert((int) $redis->command(['EXISTS', $keys->legacyHistory('cancellable.job')]) === 0);
+assert((int) $redis->command(['XLEN', $keys->ready()]) === 0);
+assert(!is_dir(dirname(__DIR__) . '/var/runs/' . $cancellableRun));
+
+$deletedRunRejected = false;
+try {
+    $app->monitor()->run($protectedRun);
+} catch (PipelinerException) {
+    $deletedRunRejected = true;
+}
+assert($deletedRunRejected);
+
+$beforeWorkerCleanup = $beforeWorkerApp->cleanup()->run(false, false, 0, 10, 100);
+assert($beforeWorkerCleanup->deletedRuns === 1);
+
+$orphanRunId = str_repeat('a', 32);
+$redis->command(['ZADD', $keys->runtimeCleanup(), (int) floor(microtime(true) * 1000), $orphanRunId]);
+$unavailableRuntimeConfig = $config;
+$unavailableRuntimeConfig['paths']['runtime'] = dirname(__DIR__) . '/var/definitely-missing-runtime-root';
+$failedRuntimeCleanup = Application::fromConfig($unavailableRuntimeConfig)->cleanup()->run(false, false, 0, 10, 100);
+assert($failedRuntimeCleanup->status === 'completed_with_errors');
+assert($failedRuntimeCleanup->runtimeDirectoriesFailed === 1);
+assert($failedRuntimeCleanup->runtimePending === 1);
+assert($failedRuntimeCleanup->runtimeLastError !== '');
+
+$orphanDirectory = dirname(__DIR__) . '/var/runs/' . $orphanRunId;
+assert(mkdir($orphanDirectory . '/nested', 0770, true));
+assert(file_put_contents($orphanDirectory . '/nested/temp.txt', 'temporary') !== false);
+$sentinel = dirname(__DIR__) . '/var/runtime-cleanup-sentinel.txt';
+assert(file_put_contents($sentinel, 'keep') !== false);
+if (PHP_OS_FAMILY !== 'Windows') { assert(symlink($sentinel, $orphanDirectory . '/sentinel-link')); }
+$orphanCleanup = $app->cleanup()->run(false, false, 0, 10, 100);
+assert($orphanCleanup->runtimeDirectoriesDeleted === 1);
+assert($orphanCleanup->runtimeDirectoriesFailed === 0);
+assert($orphanCleanup->runtimePending === 0);
+assert(!file_exists($orphanDirectory));
+assert(file_get_contents($sentinel) === 'keep');
+assert(unlink($sentinel));
+
+echo "PASS cleanup removes terminal data without storing permanent history" . PHP_EOL;

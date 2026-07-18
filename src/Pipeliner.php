@@ -210,8 +210,14 @@ namespace Pipeliner\Redis {
         public function active(string $job): string { return $this->root . ':job:' . $job . ':active'; }
         /** Возвращает ключ списка явно отложенных запусков джобы. */
         public function waiting(string $job): string { return $this->root . ':job:' . $job . ':waiting'; }
-        /** Возвращает ключ истории запусков указанной джобы. */
-        public function history(string $job): string { return $this->root . ':job:' . $job . ':history'; }
+        /** Возвращает ключ временного индекса терминальных запусков, ожидающих удаления. */
+        public function cleanup(): string { return $this->root . ':runs:cleanup'; }
+        /** Возвращает очередь runtime-каталогов, удаление которых должен подтвердить файловый cleanup. */
+        public function runtimeCleanup(): string { return $this->root . ':runs:runtime-cleanup'; }
+        /** Возвращает ключ блокировки, запрещающей одновременный запуск двух очисток. */
+        public function cleanupLock(): string { return $this->root . ':maintenance:cleanup'; }
+        /** Возвращает прежний ключ истории только для одноразового удаления legacy-данных. */
+        public function legacyHistory(string $job): string { return $this->root . ':job:' . $job . ':history'; }
         /** Возвращает ключ Hash с состоянием конкретного запуска. */
         public function run(string $id): string { return $this->root . ':run:' . $id; }
         /** Возвращает ключ Hash с результатами шагов запуска. */
@@ -396,16 +402,16 @@ namespace Pipeliner\Redis {
                 'dispatch' => <<<'LUA'
 local active=redis.call('GET',KEYS[1]); if active then return {0,active} end
 redis.call('SET',KEYS[1],ARGV[1]); redis.call('HSET',KEYS[2],'id',ARGV[1],'job',ARGV[2],'status','queued','definition',ARGV[3],'created_at',ARGV[4],'updated_at',ARGV[4],'task_count',ARGV[5],'current_task','','current_task_id','','current_task_index','-1','task_progress','0','progress_message','','worker_id','','heartbeat_at','0','started_at','','finished_at','','error','','resolution','','cancel_requested_at','','cancel_reason','')
-redis.call('ZADD',KEYS[3],ARGV[4],ARGV[1]); local m=redis.call('XADD',KEYS[4],'*','run_id',ARGV[1],'job',ARGV[2]); redis.call('HSET',KEYS[2],'queue_message_id',m); redis.call('XADD',KEYS[5],'*','type','queued','at',ARGV[4]); return {1,ARGV[1]}
+local m=redis.call('XADD',KEYS[3],'*','run_id',ARGV[1],'job',ARGV[2]); redis.call('HSET',KEYS[2],'queue_message_id',m); redis.call('XADD',KEYS[4],'*','type','queued','at',ARGV[4]); return {1,ARGV[1]}
 LUA,
                 'enqueue' => <<<'LUA'
-redis.call('HSET',KEYS[3],'id',ARGV[1],'job',ARGV[2],'definition',ARGV[3],'created_at',ARGV[4],'updated_at',ARGV[4],'task_count',ARGV[5],'current_task','','current_task_id','','current_task_index','-1','task_progress','0','progress_message','','worker_id','','heartbeat_at','0','started_at','','finished_at','','error','','resolution','','cancel_requested_at','','cancel_reason',''); redis.call('ZADD',KEYS[4],ARGV[4],ARGV[1]); local active=redis.call('GET',KEYS[1])
-if active then redis.call('HSET',KEYS[3],'status','waiting'); redis.call('RPUSH',KEYS[2],ARGV[1]); redis.call('XADD',KEYS[6],'*','type','waiting','at',ARGV[4]); return {1,'waiting',active} end
-redis.call('SET',KEYS[1],ARGV[1]); redis.call('HSET',KEYS[3],'status','queued'); local m=redis.call('XADD',KEYS[5],'*','run_id',ARGV[1],'job',ARGV[2]); redis.call('HSET',KEYS[3],'queue_message_id',m); redis.call('XADD',KEYS[6],'*','type','queued','at',ARGV[4]); return {1,'queued',''}
+redis.call('HSET',KEYS[3],'id',ARGV[1],'job',ARGV[2],'definition',ARGV[3],'created_at',ARGV[4],'updated_at',ARGV[4],'task_count',ARGV[5],'current_task','','current_task_id','','current_task_index','-1','task_progress','0','progress_message','','worker_id','','heartbeat_at','0','started_at','','finished_at','','error','','resolution','','cancel_requested_at','','cancel_reason',''); local active=redis.call('GET',KEYS[1])
+if active then redis.call('HSET',KEYS[3],'status','waiting'); redis.call('RPUSH',KEYS[2],ARGV[1]); redis.call('XADD',KEYS[5],'*','type','waiting','at',ARGV[4]); return {1,'waiting',active} end
+redis.call('SET',KEYS[1],ARGV[1]); redis.call('HSET',KEYS[3],'status','queued'); local m=redis.call('XADD',KEYS[4],'*','run_id',ARGV[1],'job',ARGV[2]); redis.call('HSET',KEYS[3],'queue_message_id',m); redis.call('XADD',KEYS[5],'*','type','queued','at',ARGV[4]); return {1,'queued',''}
 LUA,
                 'finish' => <<<'LUA'
-local active=redis.call('GET',KEYS[1]); if active~=ARGV[2] then return {0,active or ''} end; local status=redis.call('HGET',KEYS[3],'status'); if status=='cancelling' and ARGV[5]~='cancelled' then return {0,'cancelling'} end; local old=redis.call('HGET',KEYS[3],'queue_message_id'); if old then redis.call('XACK',KEYS[4],ARGV[7],old) end
-local progress=redis.call('HGET',KEYS[3],'task_progress') or '0'; if ARGV[5]=='completed' then progress='100' end; redis.call('HSET',KEYS[3],'status',ARGV[5],'resolution',ARGV[6],'updated_at',ARGV[4],'finished_at',ARGV[4],'heartbeat_at',ARGV[4],'task_progress',progress); redis.call('XADD',KEYS[5],'*','type',ARGV[5],'at',ARGV[4],'resolution',ARGV[6]); local next=redis.call('LPOP',KEYS[2]); if not next then redis.call('DEL',KEYS[1]); return {1,''} end
+local active=redis.call('GET',KEYS[1]); if active~=ARGV[2] then return {0,active or ''} end; local status=redis.call('HGET',KEYS[3],'status'); if status=='cancelling' and ARGV[5]~='cancelled' then return {0,'cancelling'} end; local old=redis.call('HGET',KEYS[3],'queue_message_id'); if old then redis.call('XACK',KEYS[4],ARGV[7],old); redis.call('XDEL',KEYS[4],old) end
+local progress=redis.call('HGET',KEYS[3],'task_progress') or '0'; if ARGV[5]=='completed' then progress='100' end; redis.call('HSET',KEYS[3],'status',ARGV[5],'resolution',ARGV[6],'updated_at',ARGV[4],'finished_at',ARGV[4],'heartbeat_at',ARGV[4],'task_progress',progress); redis.call('ZADD',KEYS[6],ARGV[4],ARGV[2]); redis.call('XADD',KEYS[5],'*','type',ARGV[5],'at',ARGV[4],'resolution',ARGV[6]); local next=redis.call('LPOP',KEYS[2]); if not next then redis.call('DEL',KEYS[1]); return {1,''} end
 redis.call('SET',KEYS[1],next); local h=ARGV[1]..':run:'..next; local e=h..':events'; redis.call('HSET',h,'status','queued','updated_at',ARGV[4]); local m=redis.call('XADD',KEYS[4],'*','run_id',next,'job',ARGV[3]); redis.call('HSET',h,'queue_message_id',m); redis.call('XADD',e,'*','type','queued','at',ARGV[4]); return {1,next}
 LUA,
                 'start' => <<<'LUA'
@@ -417,12 +423,25 @@ local active=redis.call('GET',KEYS[1]); if active~=ARGV[1] then return {0,active
 LUA,
                 'cancel' => <<<'LUA'
 local active=redis.call('GET',KEYS[1]); if active~=ARGV[2] then return {0,'not-active'} end; local status=redis.call('HGET',KEYS[3],'status'); if status=='cancelling' then return {1,'cancelling'} end; if status=='running' then redis.call('HSET',KEYS[3],'status','cancelling','cancel_requested_at',ARGV[4],'cancel_reason',ARGV[5],'updated_at',ARGV[4]); redis.call('XADD',KEYS[5],'*','type','cancellation_requested','at',ARGV[4],'reason',ARGV[5]); return {1,'cancelling'} end; if status~='queued' then return {0,status or 'missing'} end
-redis.call('HSET',KEYS[3],'status','cancelled','resolution','cancelled','cancel_requested_at',ARGV[4],'cancel_reason',ARGV[5],'updated_at',ARGV[4],'finished_at',ARGV[4],'heartbeat_at',ARGV[4]); redis.call('XADD',KEYS[5],'*','type','cancellation_requested','at',ARGV[4],'reason',ARGV[5]); redis.call('XADD',KEYS[5],'*','type','cancelled','at',ARGV[4],'resolution','cancelled'); local old=redis.call('HGET',KEYS[3],'queue_message_id'); if old then redis.pcall('XACK',KEYS[4],ARGV[6],old); redis.call('XDEL',KEYS[4],old) end; local next=redis.call('LPOP',KEYS[2]); if not next then redis.call('DEL',KEYS[1]); return {1,'cancelled'} end
+redis.call('HSET',KEYS[3],'status','cancelled','resolution','cancelled','cancel_requested_at',ARGV[4],'cancel_reason',ARGV[5],'updated_at',ARGV[4],'finished_at',ARGV[4],'heartbeat_at',ARGV[4]); redis.call('ZADD',KEYS[6],ARGV[4],ARGV[2]); redis.call('XADD',KEYS[5],'*','type','cancellation_requested','at',ARGV[4],'reason',ARGV[5]); redis.call('XADD',KEYS[5],'*','type','cancelled','at',ARGV[4],'resolution','cancelled'); local old=redis.call('HGET',KEYS[3],'queue_message_id'); if old then redis.pcall('XACK',KEYS[4],ARGV[6],old); redis.call('XDEL',KEYS[4],old) end; local next=redis.call('LPOP',KEYS[2]); if not next then redis.call('DEL',KEYS[1]); return {1,'cancelled'} end
 redis.call('SET',KEYS[1],next); local h=ARGV[1]..':run:'..next; local e=h..':events'; redis.call('HSET',h,'status','queued','updated_at',ARGV[4]); local m=redis.call('XADD',KEYS[4],'*','run_id',next,'job',ARGV[3]); redis.call('HSET',h,'queue_message_id',m); redis.call('XADD',e,'*','type','queued','at',ARGV[4]); return {1,'cancelled'}
+LUA,
+                'cleanup_run' => <<<'LUA'
+local score=redis.call('ZSCORE',KEYS[6],ARGV[1]); if not score then return {0,'not-indexed'} end; if tonumber(score)>tonumber(ARGV[2]) then return {0,'not-due'} end
+if redis.call('EXISTS',KEYS[3])==0 then redis.call('ZADD',KEYS[9],ARGV[2],ARGV[1]); redis.call('UNLINK',KEYS[4],KEYS[5]); redis.call('ZREM',KEYS[6],ARGV[1]); return {1,'missing'} end
+local job=redis.call('HGET',KEYS[3],'job'); local status=redis.call('HGET',KEYS[3],'status'); if job~=ARGV[4] then return {0,'job-changed'} end; if status~='completed' and status~='cancelled' and status~='failed' then redis.call('ZREM',KEYS[6],ARGV[1]); return {0,'non-terminal'} end
+if redis.call('GET',KEYS[1])==ARGV[1] or redis.call('LPOS',KEYS[2],ARGV[1]) then return {0,'reserved'} end; local old=redis.call('HGET',KEYS[3],'queue_message_id'); if old then redis.pcall('XACK',KEYS[7],ARGV[3],old); redis.call('XDEL',KEYS[7],old) end
+redis.call('ZADD',KEYS[9],ARGV[2],ARGV[1]); redis.call('UNLINK',KEYS[3],KEYS[4],KEYS[5]); redis.call('ZREM',KEYS[6],ARGV[1]); redis.call('ZREM',KEYS[8],ARGV[1]); return {1,'deleted'}
+LUA,
+                'cleanup_unlock' => <<<'LUA'
+if redis.call('GET',KEYS[1])==ARGV[1] then return redis.call('DEL',KEYS[1]) end; return 0
+LUA,
+                'queue_delete' => <<<'LUA'
+redis.pcall('XACK',KEYS[1],ARGV[1],ARGV[2]); return redis.call('XDEL',KEYS[1],ARGV[2])
 LUA,
                 'retry' => <<<'LUA'
 local active=redis.call('GET',KEYS[1]); if active~=ARGV[1] then return {0,'not-active'} end; local status=redis.call('HGET',KEYS[2],'status'); local hb=tonumber(redis.call('HGET',KEYS[2],'heartbeat_at') or '0'); local up=tonumber(redis.call('HGET',KEYS[2],'updated_at') or '0'); local seen=hb>0 and hb or up; if status~='blocked' and not ((status=='running' or status=='queued' or status=='cancelling') and seen<=tonumber(ARGV[3])) then return {0,status or 'missing'} end
-local old=redis.call('HGET',KEYS[2],'queue_message_id'); if old then redis.call('XACK',KEYS[4],ARGV[4],old) end; redis.call('DEL',KEYS[3]); redis.call('HSET',KEYS[2],'status','queued','updated_at',ARGV[2],'started_at','','finished_at','','current_task','','current_task_id','','current_task_index','-1','task_progress','0','progress_message','','worker_id','','heartbeat_at','0','error','','resolution','retry','cancel_requested_at','','cancel_reason',''); local m=redis.call('XADD',KEYS[4],'*','run_id',ARGV[1],'job',ARGV[5]); redis.call('HSET',KEYS[2],'queue_message_id',m); redis.call('XADD',KEYS[5],'*','type','retried','at',ARGV[2]); return {1,ARGV[1]}
+local old=redis.call('HGET',KEYS[2],'queue_message_id'); if old then redis.call('XACK',KEYS[4],ARGV[4],old); redis.call('XDEL',KEYS[4],old) end; redis.call('DEL',KEYS[3]); redis.call('HSET',KEYS[2],'status','queued','updated_at',ARGV[2],'started_at','','finished_at','','current_task','','current_task_id','','current_task_index','-1','task_progress','0','progress_message','','worker_id','','heartbeat_at','0','error','','resolution','retry','cancel_requested_at','','cancel_reason',''); local m=redis.call('XADD',KEYS[4],'*','run_id',ARGV[1],'job',ARGV[5]); redis.call('HSET',KEYS[2],'queue_message_id',m); redis.call('XADD',KEYS[5],'*','type','retried','at',ARGV[2]); return {1,ARGV[1]}
 LUA,
                 default => throw new RedisException("Unknown script: {$name}"),
             };
@@ -482,7 +501,7 @@ namespace Pipeliner\Dispatch {
         public function dispatchDefinition(JobDefinition $job): string
         {
             $id = bin2hex(random_bytes(16)); $now = (int) floor(microtime(true) * 1000);
-            $reply = $this->scripts->run('dispatch', [$this->keys->active($job->name), $this->keys->run($id), $this->keys->history($job->name), $this->keys->ready(), $this->keys->events($id)], [$id, $job->name, $this->codec->encode($job), $now, count($job->tasks)]);
+            $reply = $this->scripts->run('dispatch', [$this->keys->active($job->name), $this->keys->run($id), $this->keys->ready(), $this->keys->events($id)], [$id, $job->name, $this->codec->encode($job), $now, count($job->tasks)]);
             if (!is_array($reply) || count($reply) < 2) { throw new PipelinerException('Invalid dispatch response.'); }
             if ((int) $reply[0] !== 1) {
                 $active = (string) $reply[1];
@@ -502,7 +521,7 @@ namespace Pipeliner\Dispatch {
         public function enqueueDefinitionAfterCurrent(JobDefinition $job): string
         {
             $id = bin2hex(random_bytes(16)); $now = (int) floor(microtime(true) * 1000);
-            $this->scripts->run('enqueue', [$this->keys->active($job->name), $this->keys->waiting($job->name), $this->keys->run($id), $this->keys->history($job->name), $this->keys->ready(), $this->keys->events($id)], [$id, $job->name, $this->codec->encode($job), $now, count($job->tasks)]);
+            $this->scripts->run('enqueue', [$this->keys->active($job->name), $this->keys->waiting($job->name), $this->keys->run($id), $this->keys->ready(), $this->keys->events($id)], [$id, $job->name, $this->codec->encode($job), $now, count($job->tasks)]);
             return $id;
         }
     }
@@ -611,6 +630,7 @@ namespace Pipeliner\Cancellation {
                 $this->keys->run($runId),
                 $this->keys->ready(),
                 $this->keys->events($runId),
+                $this->keys->cleanup(),
             ], [$this->keys->root(), $runId, $jobName, $now, $reason, $this->group]);
             if (!is_array($reply) || (int) ($reply[0] ?? 0) !== 1) {
                 throw new PipelinerException('Run cannot be cancelled: ' . (string) ($reply[1] ?? 'unknown'));
@@ -780,13 +800,13 @@ namespace Pipeliner\Worker {
             try {
                 $run = map($this->redis->command(['HGETALL', $this->keys->run($runId)]));
                 if ($run === [] || $this->redis->command(['GET', $this->keys->active($jobName)]) !== $runId) {
-                    $this->redis->command(['XACK', $this->keys->ready(), $group, $messageId]); return;
+                    $this->acknowledge($group, $messageId); return;
                 }
                 $job = $this->codec->decode($run['definition']); $now = (int) floor(microtime(true) * 1000);
                 $started = $this->scripts->run('start', [$this->keys->active($jobName), $this->keys->run($runId), $this->keys->events($runId)], [$runId, $run['started_at'] !== '' ? $run['started_at'] : $now, $consumer]);
                 if (!is_array($started) || (int) ($started[0] ?? 0) !== 1) {
                     if (($started[1] ?? '') === 'cancelling') { $this->finishCancellation($runId, $jobName, $group); }
-                    else { $this->redis->command(['XACK', $this->keys->ready(), $group, $messageId]); }
+                    else { $this->acknowledge($group, $messageId); }
                     return;
                 }
                 foreach ($job->tasks as $index => $task) {
@@ -799,20 +819,27 @@ namespace Pipeliner\Worker {
                         $error = (string) ($this->redis->command(['HGET', $this->keys->run($runId), 'error']) ?? "Task process exited with code {$execution['exit']}");
                         $blocked = $this->scripts->run('block', [$this->keys->active($jobName), $this->keys->run($runId), $this->keys->events($runId)], [$runId, (int) floor(microtime(true) * 1000), $error]);
                         if (is_array($blocked) && ($blocked[1] ?? '') === 'cancelling') { $this->finishCancellation($runId, $jobName, $group); return; }
-                        $this->redis->command(['XACK', $this->keys->ready(), $group, $messageId]); return;
+                        $this->acknowledge($group, $messageId); return;
                     }
                 }
-                $finished = $this->scripts->run('finish', [$this->keys->active($jobName), $this->keys->waiting($jobName), $this->keys->run($runId), $this->keys->ready(), $this->keys->events($runId)], [$this->keys->root(), $runId, $jobName, (int) floor(microtime(true) * 1000), 'completed', 'completed', $group]);
+                $finished = $this->scripts->run('finish', [$this->keys->active($jobName), $this->keys->waiting($jobName), $this->keys->run($runId), $this->keys->ready(), $this->keys->events($runId), $this->keys->cleanup()], [$this->keys->root(), $runId, $jobName, (int) floor(microtime(true) * 1000), 'completed', 'completed', $group]);
                 if (is_array($finished) && ($finished[1] ?? '') === 'cancelling') { $this->finishCancellation($runId, $jobName, $group); }
             } catch (\Throwable $error) {
                 if ($runId !== '' && $jobName !== '') {
                     if ($this->cancellationRequested($runId)) { $this->finishCancellation($runId, $jobName, $group); }
                     else {
                         $this->scripts->run('block', [$this->keys->active($jobName), $this->keys->run($runId), $this->keys->events($runId)], [$runId, (int) floor(microtime(true) * 1000), get_class($error) . ': ' . $error->getMessage()]);
-                        $this->redis->command(['XACK', $this->keys->ready(), $group, $messageId]);
+                        $this->acknowledge($group, $messageId);
                     }
                 }
             }
+        }
+
+        /** Подтверждает обработанное сообщение consumer group и физически удаляет его из очереди. */
+        private function acknowledge(string $group, string $messageId): void
+        {
+            $this->redis->command(['XACK', $this->keys->ready(), $group, $messageId]);
+            $this->redis->command(['XDEL', $this->keys->ready(), $messageId]);
         }
 
         /** Проверяет в Redis, был ли запрошен останов текущего запуска. */
@@ -826,7 +853,7 @@ namespace Pipeliner\Worker {
         /** Завершает отменённый запуск, подтверждает сообщение и активирует ожидающий повтор либо освобождает джобу. */
         private function finishCancellation(string $runId, string $jobName, string $group): void
         {
-            $reply = $this->scripts->run('finish', [$this->keys->active($jobName), $this->keys->waiting($jobName), $this->keys->run($runId), $this->keys->ready(), $this->keys->events($runId)], [$this->keys->root(), $runId, $jobName, (int) floor(microtime(true) * 1000), 'cancelled', 'cancelled', $group]);
+            $reply = $this->scripts->run('finish', [$this->keys->active($jobName), $this->keys->waiting($jobName), $this->keys->run($runId), $this->keys->ready(), $this->keys->events($runId), $this->keys->cleanup()], [$this->keys->root(), $runId, $jobName, (int) floor(microtime(true) * 1000), 'cancelled', 'cancelled', $group]);
             if (!is_array($reply) || (int) ($reply[0] ?? 0) !== 1) { throw new PipelinerException('Cancelled run no longer owns the job reservation.'); }
         }
 
@@ -894,13 +921,257 @@ namespace Pipeliner\Recovery {
         {
             $run = $this->monitor->run($runId); $data = $run->data;
             if (!in_array($run->effectiveStatus, ['blocked', 'stale'], true)) { throw new PipelinerException('Only blocked or stale runs can be skipped.'); }
-            $reply = $this->scripts->run('finish', [$this->keys->active($data['job']), $this->keys->waiting($data['job']), $this->keys->run($runId), $this->keys->ready(), $this->keys->events($runId)], [$this->keys->root(), $runId, $data['job'], (int) floor(microtime(true) * 1000), 'failed', 'skipped', $this->group]);
+            $reply = $this->scripts->run('finish', [$this->keys->active($data['job']), $this->keys->waiting($data['job']), $this->keys->run($runId), $this->keys->ready(), $this->keys->events($runId), $this->keys->cleanup()], [$this->keys->root(), $runId, $data['job'], (int) floor(microtime(true) * 1000), 'failed', 'skipped', $this->group]);
             if (!is_array($reply) || (int) $reply[0] !== 1) { throw new PipelinerException('Run no longer owns the job reservation.'); }
         }
     }
 }
 
+namespace Pipeliner\Maintenance {
+    use Pipeliner\Exception\PipelinerException;
+    use Pipeliner\Redis\Keyspace;
+    use Pipeliner\Redis\RespClient;
+    use Pipeliner\Redis\Scripts;
+    use function Pipeliner\Redis\map;
+
+    final readonly class CleanupReport
+    {
+        /** Создаёт итоговый отчёт cron-очистки Redis. */
+        public function __construct(
+            public string $status,
+            public int $cutoffAt,
+            public int $dueRuns,
+            public int $examinedRuns,
+            public int $deletedRuns,
+            public int $skippedRuns,
+            public int $legacyIndexedRuns,
+            public int $legacyHistoryKeys,
+            public int $legacyQueueEntries,
+            public int $runtimeDirectoriesDeleted,
+            public int $runtimeDirectoriesMissing,
+            public int $runtimeDirectoriesFailed,
+            public int $runtimePending,
+            public string $runtimeLastError,
+            public int $durationMilliseconds,
+        ) {}
+
+        /** @return array<string,int|string> Возвращает отчёт в форме для JSON и cron-лога. */
+        public function toArray(): array
+        {
+            return [
+                'status' => $this->status,
+                'cutoff_at' => $this->cutoffAt > 0 ? date(DATE_ATOM, intdiv($this->cutoffAt, 1000)) : '',
+                'due_runs' => $this->dueRuns,
+                'examined_runs' => $this->examinedRuns,
+                'deleted_runs' => $this->deletedRuns,
+                'skipped_runs' => $this->skippedRuns,
+                'legacy_indexed_runs' => $this->legacyIndexedRuns,
+                'legacy_history_keys' => $this->legacyHistoryKeys,
+                'legacy_queue_entries' => $this->legacyQueueEntries,
+                'runtime_directories_deleted' => $this->runtimeDirectoriesDeleted,
+                'runtime_directories_missing' => $this->runtimeDirectoriesMissing,
+                'runtime_directories_failed' => $this->runtimeDirectoriesFailed,
+                'runtime_pending' => $this->runtimePending,
+                'runtime_last_error' => $this->runtimeLastError,
+                'duration_ms' => $this->durationMilliseconds,
+            ];
+        }
+    }
+
+    final readonly class Cleanup
+    {
+        /** @param array<string,mixed> $config Создаёт сервис ограниченной очистки Redis и runtime-каталогов. */
+        public function __construct(private RespClient $redis, private Scripts $scripts, private Keyspace $keys, private array $config, private string $group, private string $runtimeDirectory) {}
+
+        /** Выполняет dry-run или удаляет терминальные запуски, срок технического хранения которых истёк. */
+        public function run(bool $dryRun = false, bool $legacy = false, ?int $delayHours = null, ?int $batchSize = null, ?int $maxRuns = null): CleanupReport
+        {
+            $startedAt = microtime(true);
+            $delayHours ??= (int) $this->config['delay_hours'];
+            $batchSize ??= (int) $this->config['batch_size'];
+            $maxRuns ??= (int) $this->config['max_runs'];
+            if ($delayHours < 0) { throw new PipelinerException('Cleanup delay must not be negative.'); }
+            if ($batchSize < 1 || $maxRuns < 1) { throw new PipelinerException('Cleanup batch and max runs must be positive.'); }
+
+            $token = bin2hex(random_bytes(16));
+            $lock = $this->redis->command(['SET', $this->keys->cleanupLock(), $token, 'NX', 'EX', max(60, (int) $this->config['lock_seconds'])]);
+            if ($lock !== 'OK') {
+                return new CleanupReport('skipped_locked', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, (int) $this->redis->command(['ZCARD', $this->keys->runtimeCleanup()]), '', (int) round((microtime(true) - $startedAt) * 1000));
+            }
+
+            try {
+                $legacyStats = $legacy ? $this->legacy($dryRun, $batchSize) : ['indexed' => 0, 'history' => 0, 'queue' => 0];
+                $runtimeStats = $this->cleanupPendingRuntime($dryRun, $maxRuns);
+                $cutoff = (int) floor(microtime(true) * 1000) - $delayHours * 3_600_000;
+                $dueRuns = (int) $this->redis->command(['ZCOUNT', $this->keys->cleanup(), '-inf', $cutoff]);
+                $candidates = $this->redis->command(['ZRANGE', $this->keys->cleanup(), '-inf', $cutoff, 'BYSCORE', 'LIMIT', 0, $maxRuns]);
+                if (!is_array($candidates)) { throw new PipelinerException('Invalid cleanup index response.'); }
+                if ($dryRun) {
+                    return new CleanupReport('dry_run', $cutoff, $dueRuns, count($candidates), 0, 0, $legacyStats['indexed'], $legacyStats['history'], $legacyStats['queue'], 0, 0, 0, $runtimeStats['pending'], '', (int) round((microtime(true) - $startedAt) * 1000));
+                }
+
+                $deleted = 0; $skipped = 0; $examined = 0;
+                foreach (array_chunk($candidates, $batchSize) as $batch) {
+                    foreach ($batch as $candidate) {
+                        $runId = (string) $candidate; $examined++;
+                        $jobName = $this->redis->command(['HGET', $this->keys->run($runId), 'job']);
+                        $jobName = is_string($jobName) && $jobName !== '' ? $jobName : '__missing.job';
+                        $reply = $this->scripts->run('cleanup_run', [
+                            $this->keys->active($jobName),
+                            $this->keys->waiting($jobName),
+                            $this->keys->run($runId),
+                            $this->keys->results($runId),
+                            $this->keys->events($runId),
+                            $this->keys->cleanup(),
+                            $this->keys->ready(),
+                            $this->keys->legacyHistory($jobName),
+                            $this->keys->runtimeCleanup(),
+                        ], [$runId, $cutoff, $this->group, $jobName]);
+                        if (is_array($reply) && (int) ($reply[0] ?? 0) === 1) {
+                            $deleted++;
+                            $this->cleanupRuntimeEntry($runId, $runtimeStats);
+                        }
+                        else { $skipped++; }
+                    }
+                }
+
+                $runtimeStats['pending'] = (int) $this->redis->command(['ZCARD', $this->keys->runtimeCleanup()]);
+                $status = $runtimeStats['failed'] > 0 ? 'completed_with_errors' : 'completed';
+
+                return new CleanupReport($status, $cutoff, $dueRuns, $examined, $deleted, $skipped, $legacyStats['indexed'], $legacyStats['history'], $legacyStats['queue'], $runtimeStats['deleted'], $runtimeStats['missing'], $runtimeStats['failed'], $runtimeStats['pending'], $runtimeStats['last_error'], (int) round((microtime(true) - $startedAt) * 1000));
+            } finally {
+                $this->scripts->run('cleanup_unlock', [$this->keys->cleanupLock()], [$token]);
+            }
+        }
+
+        /** @return array{deleted:int,missing:int,failed:int,pending:int,last_error:string} Повторяет незавершённые попытки файловой очистки прошлых cron-запусков. */
+        private function cleanupPendingRuntime(bool $dryRun, int $limit): array
+        {
+            $pending = (int) $this->redis->command(['ZCARD', $this->keys->runtimeCleanup()]);
+            $stats = ['deleted' => 0, 'missing' => 0, 'failed' => 0, 'pending' => $pending, 'last_error' => ''];
+            if ($dryRun || $pending === 0) { return $stats; }
+            $runIds = $this->redis->command(['ZRANGE', $this->keys->runtimeCleanup(), 0, $limit - 1]);
+            if (!is_array($runIds)) { throw new PipelinerException('Invalid runtime cleanup queue response.'); }
+            foreach ($runIds as $runId) { $this->cleanupRuntimeEntry((string) $runId, $stats); }
+            $stats['pending'] = (int) $this->redis->command(['ZCARD', $this->keys->runtimeCleanup()]);
+
+            return $stats;
+        }
+
+        /** @param array{deleted:int,missing:int,failed:int,pending:int,last_error:string} $stats Удаляет один runtime-каталог и подтверждает успех в Redis. */
+        private function cleanupRuntimeEntry(string $runId, array &$stats): void
+        {
+            try {
+                $result = $this->deleteRuntimeDirectory($runId);
+                $stats[$result]++;
+                $this->redis->command(['ZREM', $this->keys->runtimeCleanup(), $runId]);
+            } catch (\Throwable $error) {
+                $stats['failed']++;
+                $stats['last_error'] = get_class($error) . ': ' . $error->getMessage();
+            }
+        }
+
+        /** Удаляет строго var/runs/<run-id> без перехода по символическим ссылкам и сообщает deleted либо missing. */
+        private function deleteRuntimeDirectory(string $runId): string
+        {
+            // Разрешает только внутренний run_id из 32 строчных hex-символов, исключая сегменты пути и traversal.
+            if (!preg_match('/^[a-f0-9]{32}$/', $runId)) { throw new PipelinerException("Invalid runtime cleanup run id: {$runId}"); }
+            $base = realpath($this->runtimeDirectory);
+            if ($base === false || !is_dir($base)) { throw new PipelinerException("Runtime root is unavailable: {$this->runtimeDirectory}"); }
+            $target = $base . DIRECTORY_SEPARATOR . $runId;
+            if (is_link($target)) {
+                if (!@unlink($target)) { throw new PipelinerException("Cannot remove runtime symlink: {$target}"); }
+
+                return 'deleted';
+            }
+            if (!file_exists($target)) { return 'missing'; }
+            if (!is_dir($target)) {
+                if (!@unlink($target)) { throw new PipelinerException("Cannot remove runtime file: {$target}"); }
+
+                return 'deleted';
+            }
+            $resolved = realpath($target);
+            if ($resolved === false || !$this->samePath(dirname($resolved), $base)) { throw new PipelinerException("Unsafe runtime cleanup path: {$target}"); }
+
+            $iterator = new \RecursiveIteratorIterator(
+                new \RecursiveDirectoryIterator($resolved, \FilesystemIterator::SKIP_DOTS),
+                \RecursiveIteratorIterator::CHILD_FIRST,
+            );
+            foreach ($iterator as $item) {
+                $path = $item->getPathname();
+                if ($item->isLink() || !$item->isDir()) {
+                    if (!@unlink($path)) { throw new PipelinerException("Cannot remove runtime entry: {$path}"); }
+                } elseif (!@rmdir($path)) {
+                    throw new PipelinerException("Cannot remove runtime directory: {$path}");
+                }
+            }
+            if (!@rmdir($resolved)) { throw new PipelinerException("Cannot remove runtime directory: {$resolved}"); }
+
+            return 'deleted';
+        }
+
+        /** Сравнивает канонические пути с учётом нечувствительности Windows к регистру. */
+        private function samePath(string $left, string $right): bool
+        {
+            return PHP_OS_FAMILY === 'Windows' ? strcasecmp($left, $right) === 0 : strcmp($left, $right) === 0;
+        }
+
+        /** @return array{indexed:int,history:int,queue:int} Индексирует старые terminal-запуски и удаляет прежние history/queue-записи. */
+        private function legacy(bool $dryRun, int $scanCount): array
+        {
+            $indexed = 0; $history = 0; $queue = 0;
+            foreach ($this->scanKeys($this->keys->root() . ':job:*:history', $scanCount) as $key) {
+                $history++;
+                if (!$dryRun) { $this->redis->command(['UNLINK', $key]); }
+            }
+
+            // Совпадает только с базовым Hash запуска из 32 hex-символов, исключая суффиксы :results и :events.
+            $runPattern = '/^' . preg_quote($this->keys->root(), '/') . ':run:([a-f0-9]{32})$/';
+            foreach ($this->scanKeys($this->keys->root() . ':run:*', $scanCount) as $key) {
+                if (!preg_match($runPattern, $key, $matches)) { continue; }
+                $fields = $this->redis->command(['HMGET', $key, 'status', 'finished_at', 'updated_at']);
+                if (!is_array($fields) || !in_array((string) ($fields[0] ?? ''), ['completed', 'cancelled', 'failed'], true)) { continue; }
+                if ($dryRun) { $indexed++; }
+                else {
+                    $finishedAt = max(0, (int) ($fields[1] ?? 0), (int) ($fields[2] ?? 0));
+                    $indexed += (int) $this->redis->command(['ZADD', $this->keys->cleanup(), 'NX', $finishedAt, (string) $matches[1]]);
+                }
+            }
+
+            $start = '-';
+            do {
+                $entries = $this->redis->command(['XRANGE', $this->keys->ready(), $start, '+', 'COUNT', $scanCount]);
+                if (!is_array($entries) || $entries === []) { break; }
+                foreach ($entries as $entry) {
+                    if (!is_array($entry) || !isset($entry[0], $entry[1]) || !is_array($entry[1])) { continue; }
+                    $messageId = (string) $entry[0]; $start = '(' . $messageId;
+                    $message = map($entry[1]); $runId = $message['run_id'] ?? '';
+                    $status = $runId === '' ? null : $this->redis->command(['HGET', $this->keys->run($runId), 'status']);
+                    if ($status !== null && !in_array((string) $status, ['completed', 'cancelled', 'failed'], true)) { continue; }
+                    $queue++;
+                    if (!$dryRun) { $this->scripts->run('queue_delete', [$this->keys->ready()], [$this->group, $messageId]); }
+                }
+            } while (count($entries) === $scanCount);
+
+            return ['indexed' => $indexed, 'history' => $history, 'queue' => $queue];
+        }
+
+        /** @return \Generator<int,string> Итерирует ключи Redis через неблокирующий SCAN с заданным шаблоном. */
+        private function scanKeys(string $pattern, int $count): \Generator
+        {
+            $cursor = '0';
+            do {
+                $reply = $this->redis->command(['SCAN', $cursor, 'MATCH', $pattern, 'COUNT', $count]);
+                if (!is_array($reply) || !isset($reply[0], $reply[1]) || !is_array($reply[1])) { throw new PipelinerException('Invalid SCAN response.'); }
+                $cursor = (string) $reply[0];
+                foreach ($reply[1] as $key) { yield (string) $key; }
+            } while ($cursor !== '0');
+        }
+    }
+}
+
 namespace Pipeliner {
+    use Pipeliner\Maintenance\Cleanup;
     use Pipeliner\Cancellation\Cancellation;
     use Pipeliner\Definition\DefinitionCodec;
     use Pipeliner\Definition\JobDefinition;
@@ -943,6 +1214,15 @@ namespace Pipeliner {
         public function taskExecutor(): TaskExecutor { return new TaskExecutor($this->redis(), $this->keys, new DefinitionCodec(), $this->config['paths']['runtime']); }
         /** Создаёт сервис явного retry/skip для blocked и stale-запусков. */
         public function recovery(): Recovery { $r = $this->redis(); return new Recovery(new Scripts($r), $this->keys, new Monitor($r, $this->keys, (int) $this->config['worker']['stale_after_seconds']), (string) $this->config['worker']['group'], (int) $this->config['worker']['stale_after_seconds']); }
+        /** Создаёт сервис cron-очистки терминальных запусков без постоянного хранения истории. */
+        public function cleanup(): Cleanup
+        {
+            $defaults = ['delay_hours' => 24, 'batch_size' => 200, 'max_runs' => 2000, 'lock_seconds' => 3600];
+            $cleanupConfig = array_replace($defaults, is_array($this->config['cleanup'] ?? null) ? $this->config['cleanup'] : []);
+            $r = $this->redis();
+
+            return new Cleanup($r, new Scripts($r), $this->keys, $cleanupConfig, (string) $this->config['worker']['group'], (string) $this->config['paths']['runtime']);
+        }
     }
 
     /** Возвращает единый лениво созданный экземпляр Pipeliner для текущего PHP-процесса. */

@@ -40,6 +40,8 @@
 8. Redis Streams обеспечивает at-least-once доставку, а не абсолютную exactly-once семантику внешних эффектов.
 9. При отмене `running`-запуск остаётся зарезервированным в состоянии `cancelling`, пока worker не подтвердит остановку дочернего процесса и не выставит `cancelled`.
 10. Отмена процесса не является транзакционным откатом внешних эффектов таска; таски с собственными дочерними процессами должны обрабатывать запрос через `TaskContext`.
+11. Постоянная история запусков не хранится. Только терминальные запуски временно индексируются для cron-очистки Redis и `var/runs/`; активные, blocked и stale данные никогда не удаляются автоматически.
+12. Неудачная очистка runtime-каталога сохраняет `run_id` в отдельной Redis-очереди и повторяется следующим cron. Символические ссылки не прослеживаются за пределы каталога запуска.
 
 ## Публичный PHP API
 
@@ -94,6 +96,8 @@ chmod +x jobs/*.job.php bin/pipeliner.php
 ./jobs/getsite.job.php
 ```
 
+`bin/pipeliner.php` имеет такой же shebang и запускается напрямую как служебная CLI-команда. Исполняемый режим для него и примера джобы хранится в Git; `chmod +x` требуется после копирования только тогда, когда транспорт потерял Unix-права.
+
 На Windows используется:
 
 ```powershell
@@ -105,13 +109,14 @@ php jobs/getsite.job.php
 Служебные команды:
 
 ```bash
-php bin/pipeliner.php worker
-php bin/pipeliner.php status getsite.job
-php bin/pipeliner.php run-status <run-id>
-php bin/pipeliner.php cancel getsite.job [reason]
-php bin/pipeliner.php cancel-run <run-id> [reason]
-php bin/pipeliner.php blocked:retry <run-id>
-php bin/pipeliner.php blocked:skip <run-id>
+./bin/pipeliner.php worker
+./bin/pipeliner.php status getsite.job
+./bin/pipeliner.php run-status <run-id>
+./bin/pipeliner.php cancel getsite.job [reason]
+./bin/pipeliner.php cancel-run <run-id> [reason]
+./bin/pipeliner.php cleanup [--dry-run] [--legacy] [--delay-hours=N] [--batch=N] [--max-runs=N]
+./bin/pipeliner.php blocked:retry <run-id>
+./bin/pipeliner.php blocked:skip <run-id>
 ```
 
 ## Redis
@@ -134,7 +139,8 @@ php bin/pipeliner.php blocked:skip <run-id>
 - Hash состояния запуска;
 - Hash результатов шагов;
 - Stream событий запуска;
-- sorted set истории запусков.
+- временный sorted set терминальных запусков, ожидающих cron-очистки.
+- временный sorted set runtime-каталогов, удаление которых ещё не подтверждено.
 
 Lua-скрипты встроены в `Scripts::source()` внутри `src/Pipeliner.php`. Отдельного каталога `lua/` больше нет.
 
@@ -176,6 +182,8 @@ $context->progress(50, 'Обработана половина');
 ```
 
 `stale` вычисляется по `heartbeat_at` и `updated_at`, но не перезаписывает сохранённый Redis-статус и не снимает резервирование.
+
+Постоянного `job:*:history` нет. Терминальные запуски (`completed`, `cancelled`, `failed`) попадают во временный `runs:cleanup` и удаляются командой `cleanup` после `PIPELINER_CLEANUP_DELAY_HOURS`. Та же команда удаляет `var/runs/<run-id>` с повтором через `runs:runtime-cleanup` при ошибке. Одноразовый `--legacy` удаляет ключи истории старого формата.
 
 Поле `definition` содержит полный снимок параметров джобы. Нельзя без фильтрации отдавать весь `RunStatus::toArray()` недоверенному пользователю.
 
@@ -237,6 +245,7 @@ php -d zend.assertions=1 -d assert.exception=1 tests/run.php
 - внешний каталог jobs с собственным `tasks/`;
 - `blocked`, явный retry и skip;
 - отмену queued/running-запуска, остановку дочернего процесса и повторный запуск после `cancelled`.
+- отсутствие постоянной истории и cron-очистку Redis/runtime только терминальных запусков.
 
 Во время разработки интеграционный тест запускался с временным Docker-контейнером `redis:7-alpine`. Контейнеры и runtime-файлы после тестов удалялись.
 
@@ -252,10 +261,8 @@ php -d zend.assertions=1 -d assert.exception=1 tests/run.php
 ## Известные ограничения и технический долг
 
 - Большая часть классов находится в одном `src/Pipeliner.php`; при росте проекта стоит разнести классы по отдельным файлам без изменения публичного API.
-- Нет публичного API списка истории запусков, хотя sorted set истории уже записывается.
 - Нет API чтения Stream событий запуска.
-- Нет отмены выполняющейся джобы.
-- Нет очистки старых Redis Hash/Streams и runtime-каталогов по retention policy.
+- Очистка Redis требует настроенного cron; без него временный индекс и терминальные данные будут расти.
 - Нет ротации stdout/stderr логов тасков.
 - Нет автоматического supervisor/systemd unit-файла.
 - Нет end-to-end теста Unix socket в Linux CI.

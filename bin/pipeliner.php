@@ -9,6 +9,20 @@ use function Pipeliner\pipeliner;
 
 $command = $argv[1] ?? 'help';
 
+/** Возвращает целое значение CLI-опции вида --name=N либо null, если опция не передана. */
+$integerOption = static function (array $arguments, string $name): ?int {
+    $prefix = "--{$name}=";
+    foreach ($arguments as $argument) {
+        if (!str_starts_with($argument, $prefix)) { continue; }
+        $value = substr($argument, strlen($prefix));
+        if ($value === '' || !ctype_digit($value)) { throw new InvalidArgumentException("Option --{$name} must be a non-negative integer."); }
+
+        return (int) $value;
+    }
+
+    return null;
+};
+
 try {
     switch ($command) {
         case 'worker':
@@ -32,6 +46,23 @@ try {
             $result = pipeliner()->cancellation()->cancelRun($id, implode(' ', array_slice($argv, 3)));
             echo json_encode($result->toArray(), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) . PHP_EOL;
             break;
+        case 'cleanup':
+            $arguments = array_slice($argv, 2);
+            foreach ($arguments as $argument) {
+                if (in_array($argument, ['--dry-run', '--legacy'], true)) { continue; }
+                if (str_starts_with($argument, '--delay-hours=') || str_starts_with($argument, '--batch=') || str_starts_with($argument, '--max-runs=')) { continue; }
+                throw new InvalidArgumentException("Unknown cleanup option: {$argument}");
+            }
+            $report = pipeliner()->cleanup()->run(
+                in_array('--dry-run', $arguments, true),
+                in_array('--legacy', $arguments, true),
+                $integerOption($arguments, 'delay-hours'),
+                $integerOption($arguments, 'batch'),
+                $integerOption($arguments, 'max-runs'),
+            );
+            echo json_encode($report->toArray(), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) . PHP_EOL;
+            if ($report->runtimeDirectoriesFailed > 0) { exit(1); }
+            break;
         case 'blocked:retry':
             $id = $argv[2] ?? throw new InvalidArgumentException('Usage: blocked:retry <run-id>');
             pipeliner()->recovery()->retry($id);
@@ -46,13 +77,14 @@ try {
             echo <<<'HELP'
 php-pipeliner
 
-  php bin/pipeliner.php worker [--once]
-  php bin/pipeliner.php status <job>
-  php bin/pipeliner.php run-status <run-id>
-  php bin/pipeliner.php cancel <job> [reason]
-  php bin/pipeliner.php cancel-run <run-id> [reason]
-  php bin/pipeliner.php blocked:retry <run-id>
-  php bin/pipeliner.php blocked:skip <run-id>
+  ./bin/pipeliner.php worker [--once]
+  ./bin/pipeliner.php status <job>
+  ./bin/pipeliner.php run-status <run-id>
+  ./bin/pipeliner.php cancel <job> [reason]
+  ./bin/pipeliner.php cancel-run <run-id> [reason]
+  ./bin/pipeliner.php cleanup [--dry-run] [--legacy] [--delay-hours=N] [--batch=N] [--max-runs=N]
+  ./bin/pipeliner.php blocked:retry <run-id>
+  ./bin/pipeliner.php blocked:skip <run-id>
 
 Run a job directly through its executable file:
   ./jobs/getsite.job.php

@@ -16,6 +16,15 @@ chmod +x jobs/getsite.job.php
 ./jobs/getsite.job.php
 ```
 
+Служебный CLI `bin/pipeliner.php` устроен так же: первая строка `#!/usr/bin/env php` выбирает PHP из `PATH`, поэтому после установки исполняемого флага интерпретатор перед командой указывать не нужно:
+
+```bash
+chmod +x bin/pipeliner.php
+./bin/pipeliner.php help
+```
+
+Команда `php -v` для этого пользователя должна показывать PHP 8.3 или новее. При установке из Git исполняемый флаг уже хранится в репозитории; повторный `chmod` нужен только если способ копирования файлов потерял Unix-права.
+
 На Windows:
 
 ```powershell
@@ -97,7 +106,7 @@ $runId = pipeliner()->dispatcher()->dispatchFile(
 Worker — отдельный долгоживущий PHP-процесс. Он читает Redis Stream, выполняет одну джобу за раз, запускает каждый таск в отдельном дочернем PHP-процессе и отслеживает запросы отмены:
 
 ```bash
-php bin/pipeliner.php worker
+./bin/pipeliner.php worker
 ```
 
 Для параллельного выполнения разных джоб можно запустить несколько workers. Атомарное резервирование имени джобы всё равно не позволит двум workers одновременно выполнять два экземпляра одной и той же джобы.
@@ -313,8 +322,8 @@ echo json_encode([
 ### CLI-мониторинг
 
 ```bash
-php bin/pipeliner.php status getsite.job
-php bin/pipeliner.php run-status <run-id>
+./bin/pipeliner.php status getsite.job
+./bin/pipeliner.php run-status <run-id>
 ```
 
 Обе команды печатают JSON. `status` показывает джобу и её активный запуск, а `run-status` позволяет проверить конкретный запуск, в том числе уже завершённый.
@@ -346,8 +355,8 @@ $result = pipeliner()->cancellation()->cancelRun($runId, 'Запрос поль�
 CLI-команды выполняют те же операции и печатают JSON:
 
 ```bash
-php bin/pipeliner.php cancel getsite.job "Остановлено администратором"
-php bin/pipeliner.php cancel-run <run-id> "Запрос пользователя"
+./bin/pipeliner.php cancel getsite.job "Остановлено администратором"
+./bin/pipeliner.php cancel-run <run-id> "Запрос пользователя"
 ```
 
 Поведение зависит от текущего состояния:
@@ -370,13 +379,57 @@ Worker опрашивает запрос с интервалом `PIPELINER_CANC
 
 Если worker аварийно завершился после принятия запроса, состояние `cancelling` со временем станет эффективным `stale`. Резервирование намеренно сохраняется до ручного `blocked:retry` или `blocked:skip`.
 
+### Очистка Redis без хранения истории
+
+Pipeliner не хранит постоянную историю запусков. После перехода в `completed`, `cancelled` или `failed` запуск добавляется во временный индекс очистки. По умолчанию его состояние, результаты, события и файлы `var/runs/<run-id>/` доступны ещё 24 часа, чтобы админка успела увидеть конечный статус и логи тасков.
+
+Очистка запускается отдельной короткой командой и не требует работающего worker:
+
+```bash
+./bin/pipeliner.php cleanup
+```
+
+Предварительная проверка без удаления:
+
+```bash
+./bin/pipeliner.php cleanup --dry-run
+```
+
+Команда удаляет только терминальные запуски старше `PIPELINER_CLEANUP_DELAY_HOURS`. Непосредственно перед `UNLINK` она атомарно перепроверяет статус, активное резервирование и очередь повторов. Затем удаляется строго соответствующий каталог `var/runs/<run-id>`. Состояния `waiting`, `queued`, `running`, `cancelling`, `blocked` и `stale` не удаляются.
+
+Перед удалением Redis записывает `run_id` во временную очередь `runs:runtime-cleanup`. Запись удаляется только после успешной файловой очистки. Если каталог недоступен из-за прав или ошибки файловой системы, следующий cron повторит попытку. Рекурсивное удаление не следует по символическим ссылкам: удаляется сама ссылка, но не внешний файл или каталог, на который она указывает.
+
+После удаления вызов `monitor()->run($runId)` или `run-status <run-id>` вернёт ошибку `Run not found`. Это ожидаемо: Redis используется для выполнения и оперативного мониторинга, а не как архив.
+
+Параметры одного запуска можно переопределить:
+
+```bash
+./bin/pipeliner.php cleanup \
+    --delay-hours=24 \
+    --batch=200 \
+    --max-runs=2000
+```
+
+`--batch` задаёт размер обрабатываемой PHP-порции, а `--max-runs` ограничивает общее число удалений за один запуск cron. Redis-lock не допускает двух одновременных очисток. Если lock уже занят, команда возвращает JSON со статусом `skipped_locked` и кодом завершения `0`.
+
+После обновления проекта один раз следует обработать данные старого формата:
+
+```bash
+./bin/pipeliner.php cleanup --legacy --dry-run
+./bin/pipeliner.php cleanup --legacy
+```
+
+Режим `--legacy` через `SCAN` находит старые терминальные запуски, удаляет прежние ключи `job:*:history` и очищает обработанные сообщения старого Redis Stream. Обычному ежедневному cron флаг `--legacy` не требуется.
+
+Команда печатает JSON-отчёт с числом найденных, удалённых и пропущенных запусков, а также полями `runtime_directories_deleted`, `runtime_directories_missing`, `runtime_directories_failed`, `runtime_pending` и `runtime_last_error`. При ошибке Redis, некорректной опции или неудачной файловой очистке она завершается с кодом `1`.
+
 ### Заблокированные и stale-запуски
 
 При ошибке или потере heartbeat джоба остаётся зарезервированной. Решение принимается вручную:
 
 ```bash
-php bin/pipeliner.php blocked:retry <run-id>
-php bin/pipeliner.php blocked:skip <run-id>
+./bin/pipeliner.php blocked:retry <run-id>
+./bin/pipeliner.php blocked:skip <run-id>
 ```
 
 `blocked:retry` повторяет весь конвейер, поэтому таски с внешними эффектами должны быть идемпотентными. `blocked:skip` помечает запуск как `failed`, освобождает джобу и активирует следующий явно отложенный запуск, если он есть.
@@ -398,6 +451,10 @@ PIPELINER_JOBS_DIRECTORY=/srv/my-site/long-processes
 PIPELINER_STALE_AFTER_SECONDS=60
 PIPELINER_CANCEL_POLL_MS=500
 PIPELINER_CANCEL_GRACE_SECONDS=3
+PIPELINER_CLEANUP_DELAY_HOURS=24
+PIPELINER_CLEANUP_BATCH_SIZE=200
+PIPELINER_CLEANUP_MAX_RUNS=2000
+PIPELINER_CLEANUP_LOCK_SECONDS=3600
 ```
 
 ### Подключение Redis через Unix socket
@@ -561,6 +618,10 @@ PIPELINER_HEARTBEAT_SECONDS=10
 PIPELINER_STALE_AFTER_SECONDS=60
 PIPELINER_CANCEL_POLL_MS=500
 PIPELINER_CANCEL_GRACE_SECONDS=3
+PIPELINER_CLEANUP_DELAY_HOURS=24
+PIPELINER_CLEANUP_BATCH_SIZE=200
+PIPELINER_CLEANUP_MAX_RUNS=2000
+PIPELINER_CLEANUP_LOCK_SECONDS=3600
 ```
 
 Пример подключения через Unix socket:
@@ -573,6 +634,10 @@ PIPELINER_HEARTBEAT_SECONDS=10
 PIPELINER_STALE_AFTER_SECONDS=60
 PIPELINER_CANCEL_POLL_MS=500
 PIPELINER_CANCEL_GRACE_SECONDS=3
+PIPELINER_CLEANUP_DELAY_HOURS=24
+PIPELINER_CLEANUP_BATCH_SIZE=200
+PIPELINER_CLEANUP_MAX_RUNS=2000
+PIPELINER_CLEANUP_LOCK_SECONDS=3600
 ```
 
 Для socket-подключения настройте путь и `unixsocketperm 770` в Redis, затем добавьте worker в группу Redis:
@@ -590,7 +655,42 @@ sudo -u pipeliner redis-cli -s /run/redis/redis-server.sock ping
 
 Environment-файл `systemd` применяется только к worker. Веб-приложение, которое вызывает `dispatch*()`, должно получить те же Redis database и prefix через конфигурацию PHP-FPM или окружение сайта. Если prefix/database различаются, сайт и worker фактически будут работать с разными очередями.
 
-### 5. Сервис systemd
+### 5. Очистка Redis по cron
+
+Сначала выполнить одноразовую миграцию старых данных от имени сервисного пользователя:
+
+```bash
+sudo -u pipeliner bash -c '
+set -a
+. /etc/php-pipeliner/worker.env
+set +a
+exec /opt/php-pipeliner/bin/pipeliner.php cleanup --legacy --dry-run
+'
+```
+
+После проверки отчёта повторить без `--dry-run`.
+
+Для ежедневной очистки создать `/etc/cron.d/php-pipeliner-cleanup`:
+
+```cron
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+17 3 * * * pipeliner set -a; . /etc/php-pipeliner/worker.env; set +a; /opt/php-pipeliner/bin/pipeliner.php cleanup >> /opt/php-pipeliner/var/cleanup.log 2>&1
+```
+
+Применить права и проверить cron:
+
+```bash
+sudo chown root:root /etc/cron.d/php-pipeliner-cleanup
+sudo chmod 0644 /etc/cron.d/php-pipeliner-cleanup
+sudo systemctl restart cron.service
+sudo systemctl status cron.service
+```
+
+Пользователь `pipeliner` уже имеет запись в `/opt/php-pipeliner/var`, поэтому cron сможет создать `cleanup.log` и удалить каталоги запусков. В журнале следует контролировать `status`, `deleted_runs`, `skipped_runs`, `runtime_directories_failed`, `runtime_pending` и ошибки подключения к Redis.
+
+### 6. Сервис systemd
 
 Создать `/etc/systemd/system/php-pipeliner.service`:
 
@@ -609,7 +709,7 @@ User=pipeliner
 Group=pipeliner
 WorkingDirectory=/opt/php-pipeliner
 EnvironmentFile=/etc/php-pipeliner/worker.env
-ExecStart=/usr/bin/php8.3 /opt/php-pipeliner/bin/pipeliner.php worker
+ExecStart=/opt/php-pipeliner/bin/pipeliner.php worker
 
 Restart=on-failure
 RestartSec=5
@@ -644,9 +744,9 @@ sudo systemctl enable --now php-pipeliner.service
 sudo systemctl status php-pipeliner.service
 ```
 
-После этого worker запускается автоматически при загрузке Ubuntu. Вручную держать терминал с `php bin/pipeliner.php worker` не требуется.
+После этого worker запускается автоматически при загрузке Ubuntu. Вручную держать терминал с `./bin/pipeliner.php worker` не требуется.
 
-### 6. Управление сервисом
+### 7. Управление сервисом
 
 Основные команды:
 
@@ -684,7 +784,7 @@ stdout/stderr самого worker попадает в journal. stdout/stderr к�
 /opt/php-pipeliner/var/runs/<run-id>/task-N.err.log
 ```
 
-### 7. Что происходит при падении
+### 8. Что происходит при падении
 
 Если основной worker завершается аварийно, `systemd` запускает новый процесс через пять секунд. При этом Pipeliner намеренно не освобождает активную джобу автоматически: Redis-резервирование защищает от одновременного запуска второго экземпляра тяжёлой операции.
 
@@ -697,7 +797,7 @@ sudo -u pipeliner bash -c '
 set -a
 . /etc/php-pipeliner/worker.env
 set +a
-exec /usr/bin/php8.3 /opt/php-pipeliner/bin/pipeliner.php run-status <run-id>
+exec /opt/php-pipeliner/bin/pipeliner.php run-status <run-id>
 '
 ```
 
@@ -708,7 +808,7 @@ sudo -u pipeliner bash -c '
 set -a
 . /etc/php-pipeliner/worker.env
 set +a
-exec /usr/bin/php8.3 /opt/php-pipeliner/bin/pipeliner.php blocked:retry <run-id>
+exec /opt/php-pipeliner/bin/pipeliner.php blocked:retry <run-id>
 '
 ```
 
@@ -719,7 +819,7 @@ sudo -u pipeliner bash -c '
 set -a
 . /etc/php-pipeliner/worker.env
 set +a
-exec /usr/bin/php8.3 /opt/php-pipeliner/bin/pipeliner.php blocked:skip <run-id>
+exec /opt/php-pipeliner/bin/pipeliner.php blocked:skip <run-id>
 '
 ```
 
@@ -744,7 +844,7 @@ sudo systemctl status php-pipeliner.service
 
 Сам `systemd` перезапускает процесс, но не отправляет уведомления. Для оповещений подключите существующую систему мониторинга либо отдельный `OnFailure=` unit.
 
-### 8. Обновление unit-файла или кода
+### 9. Обновление unit-файла или кода
 
 После изменения unit-файла:
 
@@ -769,4 +869,7 @@ cd /opt/php-pipeliner
 
 ```bash
 php -d zend.assertions=1 -d assert.exception=1 tests/run.php
+php -d zend.assertions=1 -d assert.exception=1 tests/integration.php
 ```
+
+`tests/integration.php` требует доступный Redis из текущей конфигурации окружения. Он проверяет очередь, блокировки, отмену долгого процесса, отсутствие постоянной истории, dry-run, legacy-миграцию, удаление терминальных запусков и безопасную очистку `var/runs/` без перехода по символическим ссылкам.

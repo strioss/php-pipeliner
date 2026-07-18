@@ -41,4 +41,10 @@ return [
         'cancel_poll_milliseconds' => (int) $env('PIPELINER_CANCEL_POLL_MS', '500'),
         'cancel_grace_seconds' => (int) $env('PIPELINER_CANCEL_GRACE_SECONDS', '3'),
     ],
+    'cleanup' => [
+        'delay_hours' => (int) $env('PIPELINER_CLEANUP_DELAY_HOURS', '24'),
+        'batch_size' => (int) $env('PIPELINER_CLEANUP_BATCH_SIZE', '200'),
+        'max_runs' => (int) $env('PIPELINER_CLEANUP_MAX_RUNS', '2000'),
+        'lock_seconds' => (int) $env('PIPELINER_CLEANUP_LOCK_SECONDS', '3600'),
+    ],
 ];
