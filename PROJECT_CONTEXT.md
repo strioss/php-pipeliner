@@ -109,6 +109,7 @@ php jobs/getsite.job.php
 Служебные команды:
 
 ```bash
+./bin/pipeliner.php ping
 ./bin/pipeliner.php worker
 ./bin/pipeliner.php status getsite.job
 ./bin/pipeliner.php run-status <run-id>
@@ -193,11 +194,18 @@ $context->progress(50, 'Обработана половина');
 
 Не использовать `chmod 777`. Предпочтительны отдельный сервисный пользователь или общая системная группа с правами `770`.
 
+## Установка
+
+Корневой Bash-скрипт `install.sh` автоматизирует установку на Ubuntu/Debian с systemd. Он требует `root`, проверяет PHP >= 8.3, `proc_open()`, Redis и cron, копирует проект в `/opt/php-pipeliner`, создаёт пользователя/группу, закрытый `worker.env`, runtime-права, systemd unit и cron cleanup. Доступ к Redis проверяется командой `pipeliner.php ping` от имени сервисного пользователя с загруженным environment-файлом.
+
+Повторный запуск сохраняет существующий `worker.env`. При активном `php-pipeliner.service` установка останавливается до любых изменений, чтобы не прерывать долгую джобу. Пути и сервисная учётная запись переопределяются через `PIPELINER_INSTALL_DIR`, `PIPELINER_SERVICE_USER`, `PIPELINER_SERVICE_GROUP` и `PIPELINER_ENV_DIR`.
+
 Таскам отдельно нужны права на файлы, БД и внешние сервисы, с которыми они работают. Для Redis Unix socket пользователь PHP должен иметь доступ к файлу сокета и его родительским директориям.
 
 ## Текущее дерево проекта
 
 ```text
+install.sh
 bootstrap.php
 bin/
     pipeliner.php
@@ -254,8 +262,7 @@ php -d zend.assertions=1 -d assert.exception=1 tests/run.php
 - Рабочая система: Windows.
 - PHP CLI при последней проверке: 8.4.19.
 - Docker доступен.
-- Каталог на момент создания проекта не являлся Git-репозиторием.
-- Unix-флаг `+x` нельзя корректно выставить в текущей Windows-среде; его нужно зафиксировать позже в Git/Linux.
+- Исполняемый режим `100755` для `install.sh`, `bin/pipeliner.php` и примера джобы зафиксирован в Git.
 - Настройка Unix socket добавлена, но полноценный end-to-end тест socket-транспорта на Windows невозможен.
 
 ## Известные ограничения и технический долг
@@ -264,7 +271,6 @@ php -d zend.assertions=1 -d assert.exception=1 tests/run.php
 - Нет API чтения Stream событий запуска.
 - Очистка Redis требует настроенного cron; без него временный индекс и терминальные данные будут расти.
 - Нет ротации stdout/stderr логов тасков.
-- Нет автоматического supervisor/systemd unit-файла.
 - Нет end-to-end теста Unix socket в Linux CI.
 - При потере соединения сразу после отправки Redis-команды вызывающая сторона может не знать, успел ли Redis применить команду. Автоматического повтора потенциально записывающих команд намеренно нет.
 

@@ -25,6 +25,11 @@ $integerOption = static function (array $arguments, string $name): ?int {
 
 try {
     switch ($command) {
+        case 'ping':
+            $reply = pipeliner()->redis()->command(['PING']);
+            if ($reply !== 'PONG') { throw new RuntimeException('Redis PING did not return PONG.'); }
+            echo "PONG" . PHP_EOL;
+            break;
         case 'worker':
             pipeliner()->worker()->run(in_array('--once', $argv, true));
             break;
@@ -77,6 +82,7 @@ try {
             echo <<<'HELP'
 php-pipeliner
 
+  ./bin/pipeliner.php ping
   ./bin/pipeliner.php worker [--once]
   ./bin/pipeliner.php status <job>
   ./bin/pipeliner.php run-status <run-id>

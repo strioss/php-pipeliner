@@ -322,11 +322,12 @@ echo json_encode([
 ### CLI-мониторинг
 
 ```bash
+./bin/pipeliner.php ping
 ./bin/pipeliner.php status getsite.job
 ./bin/pipeliner.php run-status <run-id>
 ```
 
-Обе команды печатают JSON. `status` показывает джобу и её активный запуск, а `run-status` позволяет проверить конкретный запуск, в том числе уже завершённый.
+`ping` проверяет соединение с Redis и печатает `PONG`. Две команды мониторинга печатают JSON: `status` показывает джобу и её активный запуск, а `run-status` позволяет проверить конкретный запуск, в том числе уже завершённый.
 
 Если имя джобы, формат `run_id` или сам запуск некорректны, PHP API выбрасывает `Pipeliner\Exception\PipelinerException`. Ошибки соединения с Redis также выбрасываются как исключения и должны обрабатываться HTTP-слоем сайта.
 
@@ -490,7 +491,36 @@ unixsocketperm 770
 
 ## Установка на Ubuntu Server 24.04 LTS
 
-Ниже приведён пример установки в `/opt/php-pipeliner` с отдельным системным пользователем `pipeliner` и запуском worker через `systemd`.
+Автоматический установщик размещает проект в `/opt/php-pipeliner`, создаёт отдельного системного пользователя `pipeliner`, environment-файл, worker-сервис `systemd` и ежедневную cron-очистку:
+
+```bash
+chmod +x install.sh
+sudo ./install.sh
+```
+
+Установщик обязательно проверяет запуск от `root`, PHP 8.3 или новее, наличие `proc_open()`, команд `redis-server`/`redis-cli`, сервисов Redis и cron. Затем он запускает Redis и проверяет подключение к нему через Pipeliner от имени сервисного пользователя. При отсутствии PHP, Redis или cron установка останавливается с указанием требуемого пакета — системные пакеты автоматически не загружаются.
+
+По умолчанию создаются:
+
+- `/opt/php-pipeliner` — код и `var/runs/`;
+- `/etc/php-pipeliner/worker.env` — конфигурация Redis, worker и cleanup;
+- `/etc/systemd/system/php-pipeliner.service` — worker с автоматическим восстановлением после падения;
+- `/etc/cron.d/php-pipeliner-cleanup` — ежедневная очистка Redis и временных файлов.
+
+Существующий `worker.env` сохраняется. Если `php-pipeliner.service` уже работает, установщик отказывается продолжать, чтобы обновление не оборвало выполняющуюся многочасовую джобу. После проверки состояния джоб сервис можно остановить и запустить установщик повторно.
+
+Путь и системную учётную запись при необходимости можно изменить:
+
+```bash
+sudo \
+    PIPELINER_INSTALL_DIR=/opt/php-pipeliner \
+    PIPELINER_SERVICE_USER=pipeliner \
+    PIPELINER_SERVICE_GROUP=pipeliner \
+    PIPELINER_ENV_DIR=/etc/php-pipeliner \
+    ./install.sh
+```
+
+Ниже приведена ручная процедура той же установки. Она также нужна как справочник для настройки Redis ACL, пароля, Unix socket и внешней директории jobs.
 
 ### 1. Установка PHP 8.3
 
