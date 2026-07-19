@@ -763,6 +763,96 @@ namespace Pipeliner\Worker {
     use function Pipeliner\Redis\hset;
     use function Pipeliner\Redis\map;
 
+    final class RotatingTaskLog
+    {
+        /** @var resource|null Текущий файловый поток лога. */
+        private mixed $handle = null;
+        private int $size = 0;
+
+        /** Открывает текущий лог и перед новым выводом архивирует уже заполненный файл. */
+        public function __construct(private readonly string $path, private readonly int $maxBytes, private readonly int $maxArchives)
+        {
+            $this->open(false);
+            if ($this->maxBytes > 0 && $this->size >= $this->maxBytes) { $this->rotate(); }
+        }
+
+        /** Записывает весь блок без потери байтов, переходя к новому файлу на установленной границе размера. */
+        public function write(string $chunk): void
+        {
+            $length = strlen($chunk);
+            if ($length === 0) { return; }
+            if ($this->maxBytes <= 0) {
+                $this->append($chunk);
+                $this->flush();
+                return;
+            }
+
+            $offset = 0;
+            while ($offset < $length) {
+                if ($this->size >= $this->maxBytes) { $this->rotate(); }
+                $partLength = min($length - $offset, $this->maxBytes - $this->size);
+                $this->append(substr($chunk, $offset, $partLength));
+                $offset += $partLength;
+            }
+            $this->flush();
+        }
+
+        /** Закрывает текущий файловый поток; повторный вызов безопасен. */
+        public function close(): void
+        {
+            if (is_resource($this->handle)) { fclose($this->handle); }
+            $this->handle = null;
+        }
+
+        /** Закрывает забытый вызывающей стороной файловый поток без выбрасывания исключений. */
+        public function __destruct() { $this->close(); }
+
+        /** Открывает текущий файл для продолжения либо с очисткой и запоминает фактический размер. */
+        private function open(bool $truncate): void
+        {
+            if (is_link($this->path)) { throw new PipelinerException("Task log cannot be a symbolic link: {$this->path}"); }
+            $handle = fopen($this->path, $truncate ? 'wb' : 'ab');
+            if ($handle === false) { throw new PipelinerException("Cannot open task log: {$this->path}"); }
+            $stat = fstat($handle);
+            $this->handle = $handle;
+            $this->size = $truncate ? 0 : (int) ($stat['size'] ?? 0);
+        }
+
+        /** Сдвигает архивы, превращает текущий файл в .1 и создаёт новый пустой лог. */
+        private function rotate(): void
+        {
+            $this->close();
+            for ($archive = $this->maxArchives; $archive >= 1; $archive--) {
+                $target = $this->path . '.' . $archive;
+                $source = $archive === 1 ? $this->path : $this->path . '.' . ($archive - 1);
+                if ((file_exists($target) || is_link($target)) && !unlink($target)) { throw new PipelinerException("Cannot remove old task log archive: {$target}"); }
+                if ((file_exists($source) || is_link($source)) && !rename($source, $target)) { throw new PipelinerException("Cannot rotate task log {$source} to {$target}"); }
+            }
+            if ($this->maxArchives === 0 && (file_exists($this->path) || is_link($this->path)) && !unlink($this->path)) {
+                throw new PipelinerException("Cannot truncate rotated task log: {$this->path}");
+            }
+            $this->open(true);
+        }
+
+        /** Дописывает блок с обработкой частичной записи fwrite() и обновляет текущий размер. */
+        private function append(string $chunk): void
+        {
+            if (!is_resource($this->handle)) { throw new PipelinerException("Task log is closed: {$this->path}"); }
+            $length = strlen($chunk); $offset = 0;
+            while ($offset < $length) {
+                $written = fwrite($this->handle, substr($chunk, $offset));
+                if ($written === false || $written === 0) { throw new PipelinerException("Cannot write task log: {$this->path}"); }
+                $offset += $written; $this->size += $written;
+            }
+        }
+
+        /** Делает записанные байты видимыми читателям текущего лога без fsync на диск. */
+        private function flush(): void
+        {
+            if (!is_resource($this->handle) || !fflush($this->handle)) { throw new PipelinerException("Cannot flush task log: {$this->path}"); }
+        }
+    }
+
     final readonly class Worker
     {
         /** Создаёт worker с Redis, кодеком определений и настройками дочерних процессов. */
@@ -867,31 +957,83 @@ namespace Pipeliner\Worker {
             $directory = $this->runtimeDirectory . '/' . $runId;
             if (!is_dir($directory) && !mkdir($directory, 0770, true) && !is_dir($directory)) { throw new PipelinerException("Cannot create runtime directory: {$directory}"); }
             $null = PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null';
-            $spec = [0 => ['file', $null, 'r'], 1 => ['file', $directory . "/task-{$index}.out.log", 'a'], 2 => ['file', $directory . "/task-{$index}.err.log", 'a']];
+            $maxLogBytes = max(0, (int) ($this->config['task_log_max_bytes'] ?? 10 * 1024 * 1024));
+            $maxLogArchives = max(0, (int) ($this->config['task_log_max_archives'] ?? 5));
+            $liveRotation = PHP_OS_FAMILY !== 'Windows';
+            $logs = $liveRotation ? [
+                1 => new RotatingTaskLog($directory . "/task-{$index}.out.log", $maxLogBytes, $maxLogArchives),
+                2 => new RotatingTaskLog($directory . "/task-{$index}.err.log", $maxLogBytes, $maxLogArchives),
+            ] : [];
+            $spec = $liveRotation
+                ? [0 => ['file', $null, 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']]
+                : [0 => ['file', $null, 'r'], 1 => ['file', $directory . "/task-{$index}.out.log", 'a'], 2 => ['file', $directory . "/task-{$index}.err.log", 'a']];
             $process = proc_open([PHP_BINARY, $this->root . '/bin/task-process.php', $runId, (string) $index], $spec, $pipes, $this->root);
-            if (!is_resource($process)) { throw new PipelinerException('Cannot start task process.'); }
+            if (!is_resource($process)) {
+                foreach ($logs as $log) { $log->close(); }
+                throw new PipelinerException('Cannot start task process.');
+            }
             $lastHeartbeat = 0; $lastCancellationPoll = 0.0; $cancelObservedAt = null; $terminationSentAt = null; $forceSent = false; $exit = -1;
-            do {
+            $closed = -1;
+            try {
+                if ($liveRotation) {
+                    foreach ([1, 2] as $descriptor) {
+                        if (!isset($pipes[$descriptor]) || !is_resource($pipes[$descriptor]) || !stream_set_blocking($pipes[$descriptor], false)) {
+                            throw new PipelinerException("Cannot configure task output pipe: {$descriptor}");
+                        }
+                    }
+                }
+                do {
+                    if ($liveRotation) { $this->drainTaskOutput($pipes, $logs, 4 * 1024 * 1024); }
+                    $status = proc_get_status($process);
+                    if (!$status['running']) { $exit = (int) $status['exitcode']; break; }
+                    $now = time();
+                    if ($now - $lastHeartbeat >= (int) $this->config['heartbeat_seconds']) {
+                        $ms = (int) floor(microtime(true) * 1000);
+                        $this->redis->command(hset($this->keys->run($runId), ['heartbeat_at' => $ms, 'updated_at' => $ms])); $lastHeartbeat = $now;
+                    }
+                    $preciseNow = microtime(true);
+                    if (($preciseNow - $lastCancellationPoll) * 1000 >= max(50, (int) ($this->config['cancel_poll_milliseconds'] ?? 500))) {
+                        if ($this->cancellationRequested($runId) && $cancelObservedAt === null) { $cancelObservedAt = $preciseNow; }
+                        $lastCancellationPoll = $preciseNow;
+                    }
+                    if ($cancelObservedAt !== null && $preciseNow - $cancelObservedAt >= max(0, (int) ($this->config['cancel_grace_seconds'] ?? 3))) {
+                        if ($terminationSentAt === null) { proc_terminate($process); $terminationSentAt = $preciseNow; }
+                        elseif (!$forceSent && $preciseNow - $terminationSentAt >= 1.0) { proc_terminate($process, 9); $forceSent = true; }
+                    }
+                    usleep(100000);
+                } while (true);
+                if ($liveRotation) { $this->drainTaskOutput($pipes, $logs, PHP_INT_MAX); }
+            } catch (\Throwable $error) {
                 $status = proc_get_status($process);
-                if (!$status['running']) { $exit = (int) $status['exitcode']; break; }
-                $now = time();
-                if ($now - $lastHeartbeat >= (int) $this->config['heartbeat_seconds']) {
-                    $ms = (int) floor(microtime(true) * 1000);
-                    $this->redis->command(hset($this->keys->run($runId), ['heartbeat_at' => $ms, 'updated_at' => $ms])); $lastHeartbeat = $now;
-                }
-                $preciseNow = microtime(true);
-                if (($preciseNow - $lastCancellationPoll) * 1000 >= max(50, (int) ($this->config['cancel_poll_milliseconds'] ?? 500))) {
-                    if ($this->cancellationRequested($runId) && $cancelObservedAt === null) { $cancelObservedAt = $preciseNow; }
-                    $lastCancellationPoll = $preciseNow;
-                }
-                if ($cancelObservedAt !== null && $preciseNow - $cancelObservedAt >= max(0, (int) ($this->config['cancel_grace_seconds'] ?? 3))) {
-                    if ($terminationSentAt === null) { proc_terminate($process); $terminationSentAt = $preciseNow; }
-                    elseif (!$forceSent && $preciseNow - $terminationSentAt >= 1.0) { proc_terminate($process, 9); $forceSent = true; }
-                }
-                usleep(250000);
-            } while (true);
-            $closed = proc_close($process);
+                if ($status['running']) { proc_terminate($process, 9); }
+                throw $error;
+            } finally {
+                foreach ($pipes as $pipe) { if (is_resource($pipe)) { fclose($pipe); } }
+                foreach ($logs as $log) { $log->close(); }
+                $closed = proc_close($process);
+            }
             return ['exit' => $exit >= 0 ? $exit : $closed, 'cancelled' => $cancelObservedAt !== null];
+        }
+
+        /**
+         * Переносит доступный вывод неблокирующих stdout/stderr pipe в независимые ротируемые логи.
+         *
+         * @param array<int,mixed> $pipes
+         * @param array<int,RotatingTaskLog> $logs
+         */
+        private function drainTaskOutput(array $pipes, array $logs, int $maxBytesPerStream): void
+        {
+            foreach ([1, 2] as $descriptor) {
+                $pipe = $pipes[$descriptor] ?? null; $remaining = $maxBytesPerStream;
+                if (!is_resource($pipe) || !isset($logs[$descriptor])) { continue; }
+                while ($remaining > 0) {
+                    $chunk = fread($pipe, min(65536, $remaining));
+                    if ($chunk === false) { throw new PipelinerException("Cannot read task output pipe: {$descriptor}"); }
+                    if ($chunk === '') { break; }
+                    $logs[$descriptor]->write($chunk);
+                    $remaining -= strlen($chunk);
+                }
+            }
         }
     }
 }

@@ -14,6 +14,8 @@ use Pipeliner\Redis\Keyspace;
 putenv('PIPELINER_CANCEL_POLL_MS=50');
 putenv('PIPELINER_CANCEL_GRACE_SECONDS=0');
 putenv('PIPELINER_CLEANUP_DELAY_HOURS=0');
+putenv('PIPELINER_TASK_LOG_MAX_BYTES=65536');
+putenv('PIPELINER_TASK_LOG_MAX_ARCHIVES=3');
 
 $config = require dirname(__DIR__) . '/config/pipeliner.php';
 $app = Application::fromConfig($config);
@@ -66,6 +68,48 @@ assert($app->monitor()->run($first)->effectiveStatus === 'completed');
 assert($app->monitor()->run($second)->effectiveStatus === 'completed');
 
 echo "PASS Redis dispatch, duplicate protection, explicit queue and sequential worker" . PHP_EOL;
+
+if (PHP_OS_FAMILY !== 'Windows') {
+    $logChunks = 50; $logChunkBytes = 4096; $logMaxBytes = 65536; $logArchives = 3;
+    $logRun = $app->dispatcher()->dispatchDefinition(new JobDefinition('log-rotation.job', __FILE__, [
+        new TaskDefinition('log-output.task', 'log-output', ['chunks' => $logChunks, 'chunk_bytes' => $logChunkBytes]),
+    ], __DIR__ . '/fixtures/jobs/tasks'));
+    $app->worker()->run(true);
+    assert($app->monitor()->run($logRun)->effectiveStatus === 'completed');
+    $logDirectory = dirname(__DIR__) . '/var/runs/' . $logRun;
+
+    /** Собирает архивы от самого старого к текущему файлу, восстанавливая исходный порядок байтов. */
+    $readRotatedLog = static function (string $path, int $archives): string {
+        $content = '';
+        for ($archive = $archives; $archive >= 1; $archive--) {
+            $archivePath = $path . '.' . $archive;
+            if (is_file($archivePath)) { $content .= file_get_contents($archivePath); }
+        }
+
+        return $content . file_get_contents($path);
+    };
+
+    /** Строит ожидаемый поток тех же меняющихся символов, которые печатает тестовый таск. */
+    $expectedLog = static function (int $asciiBase) use ($logChunks, $logChunkBytes): string {
+        $content = '';
+        for ($index = 0; $index < $logChunks; $index++) { $content .= str_repeat(chr($asciiBase + $index % 26), $logChunkBytes); }
+
+        return $content;
+    };
+
+    foreach (['out' => 65, 'err' => 97] as $stream => $asciiBase) {
+        $path = $logDirectory . "/task-0.{$stream}.log";
+        assert($readRotatedLog($path, $logArchives) === $expectedLog($asciiBase));
+        assert(!file_exists($path . '.' . ($logArchives + 1)));
+        for ($archive = 0; $archive <= $logArchives; $archive++) {
+            $candidate = $archive === 0 ? $path : $path . '.' . $archive;
+            assert(is_file($candidate));
+            assert(filesize($candidate) <= $logMaxBytes);
+        }
+    }
+
+    echo "PASS stdout and stderr are rotated during large task output" . PHP_EOL;
+}
 
 $badJob = new JobDefinition('failing.job', __FILE__, [
     new TaskDefinition('analyze-file.task', 'analyze-file', [

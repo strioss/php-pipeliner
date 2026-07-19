@@ -113,7 +113,7 @@ Worker — отдельный долгоживущий PHP-процесс. Он 
 
 ### Права на рабочую директорию
 
-В корне Pipeliner используется каталог `var/`, а не `vars/`. Запись требуется прежде всего в `var/runs/` пользователю операционной системы, от имени которого работает worker и запускаются дочерние процессы тасков.
+Запись в `var/runs/` требуется пользователю операционной системы, от имени которого работает worker. Каждый таск запускается дочерним процессом того же пользователя и наследует его права.
 
 Для каждого запуска worker создаёт отдельную директорию:
 
@@ -127,30 +127,183 @@ var/runs/<run-id>/
 
 В эту же директорию указывает `$context->workDirectory()`, поэтому таски могут сохранять в ней временные и результирующие файлы.
 
-Пользователю веб-приложения, который только вызывает `dispatch()` или `dispatchFile()` и ставит джобу в Redis, запись в `var/` не требуется. Если веб-приложение и worker работают от разных пользователей, права записи достаточно предоставить только пользователю worker.
+Важно различать пользователя, который ставит джобу в очередь, и пользователя, который её выполняет:
 
-Пример для отдельного пользователя `pipeliner` на Linux:
+- CLI-файл `*.job.php` или PHP-FPM обработчик только записывает описание запуска в Redis;
+- worker читает очередь и выполняет таски;
+- права на изменяемые файлы, БД и внешние сервисы проверяются для пользователя worker, а не для пользователя, нажавшего кнопку в админке.
+
+Типичная установка использует такие права:
+
+| Ресурс | Владелец и группа | Режим | Кому нужен доступ |
+|---|---|---:|---|
+| Код Pipeliner | `root:pipeliner` | каталоги `0750`, файлы `0640` | worker читает код, root обновляет |
+| `bin/pipeliner.php`, `*.job.php` | `root:pipeliner` | `0750` | разрешён непосредственный CLI-запуск |
+| `var/`, `var/runs/` | `pipeliner:pipeliner` | `0770` | worker создаёт логи и временные файлы |
+| `/etc/php-pipeliner/worker.env` | `root:pipeliner` | `0640` | worker читает настройки и секреты Redis |
+| systemd unit и cron-файл | `root:root` | `0644` | изменяются только root |
+
+Эту схему создаёт `sudo ./install.sh`.
+
+Массовые команды `chown` и `find ... chmod` ниже следует выполнять при первоначальной установке или в согласованное окно обслуживания. Перед изменением прав работающей системы проверьте активные джобы и остановите worker: смена доступа во время записи файла может оборвать многочасовой таск.
+
+#### Один отдельный пользователь worker
+
+Если все workers работают от системного пользователя `pipeliner`, достаточно выдать запись только ему и его группе:
 
 ```bash
-sudo mkdir -p /opt/php-pipeliner/var/runs
-sudo chown -R pipeliner:pipeliner /opt/php-pipeliner/var
-sudo chmod -R 770 /opt/php-pipeliner/var
+sudo install -d -o pipeliner -g pipeliner -m 0770 \
+    /opt/php-pipeliner/var \
+    /opt/php-pipeliner/var/runs
+
+sudo find /opt/php-pipeliner/var -type d -exec chmod 0770 {} +
+sudo find /opt/php-pipeliner/var -type f -exec chmod 0660 {} +
 ```
 
-Если несколько системных пользователей должны работать с этой директорией, безопаснее создать для них общую группу и назначить её каталогу, чем открывать запись всем пользователям.
+Если доступ другим пользователям вообще не нужен, режимы можно ограничить до `0700` для каталогов и `0600` для файлов.
 
-Не рекомендуется использовать:
+Проверить права именно от имени worker:
+
+```bash
+sudo -u pipeliner test -r /opt/php-pipeliner/bootstrap.php
+sudo -u pipeliner test -w /opt/php-pipeliner/var/runs
+sudo -u pipeliner /opt/php-pipeliner/bin/pipeliner.php ping
+```
+
+#### Веб-приложение и worker работают от разных пользователей
+
+Обычная схема для сайта:
+
+- PHP-FPM работает от `www-data` и ставит джобы в Redis;
+- systemd worker работает от `pipeliner` и выполняет таски;
+- `www-data` не получает запись в `var/runs/`;
+- `www-data` не должен автоматически получать доступ к `/etc/php-pipeliner/worker.env`.
+
+Веб-пользователю нужны чтение `bootstrap.php`, PHP-классов, job/task-файлов и доступ к Redis. Для чтения кода удобно использовать отдельную группу, не совпадающую с группой runtime и секретов:
+
+```bash
+sudo groupadd --system --force pipeliner-readers
+sudo usermod -aG pipeliner-readers pipeliner
+sudo usermod -aG pipeliner-readers www-data
+
+sudo chown -R root:pipeliner-readers /opt/php-pipeliner
+sudo find /opt/php-pipeliner -type d -exec chmod 0750 {} +
+sudo find /opt/php-pipeliner -type f -exec chmod 0640 {} +
+sudo chmod 0750 \
+    /opt/php-pipeliner/install.sh \
+    /opt/php-pipeliner/bin/pipeliner.php
+sudo find /opt/php-pipeliner/jobs -type f -name '*.job.php' -exec chmod 0750 {} +
+
+# После общих прав вернуть runtime только пользователю worker.
+sudo chown -R pipeliner:pipeliner /opt/php-pipeliner/var
+sudo find /opt/php-pipeliner/var -type d -exec chmod 0770 {} +
+sudo find /opt/php-pipeliner/var -type f -exec chmod 0660 {} +
+```
+
+После добавления пользователя в группу необходимо перезапустить его долгоживущие процессы, иначе они продолжат работать со старым списком групп:
+
+```bash
+sudo systemctl restart php-pipeliner.service
+sudo systemctl restart php8.3-fpm.service
+```
+
+Название PHP-FPM unit следует заменить, если сайт использует другую версию PHP. Настройки Redis для PHP-FPM задаются отдельно в окружении сайта: `worker.env` автоматически применяется только к systemd worker и cron.
+
+Не добавляйте `www-data` в группу `pipeliner` только ради чтения исходников: в стандартной схеме эта группа имеет запись в runtime и чтение `worker.env`. Отдельная группа `pipeliner-readers` сохраняет разделение полномочий.
+
+Повторный запуск `install.sh` восстанавливает стандартную схему `root:pipeliner` для кода. Если после установки используется отдельная группа `pipeliner-readers`, приведённые выше назначения группы следует повторить после обновления через установщик.
+
+#### Jobs и tasks находятся вне проекта
+
+Worker должен проходить по всем родительским каталогам внешнего пути и читать как `*.job.php`, так и соседнюю директорию `tasks/`. Например:
+
+```bash
+sudo chown -R root:pipeliner-readers /srv/my-site/long-processes
+sudo find /srv/my-site/long-processes -type d -exec chmod 0750 {} +
+sudo find /srv/my-site/long-processes -type f -exec chmod 0640 {} +
+sudo find /srv/my-site/long-processes -type f -name '*.job.php' -exec chmod 0750 {} +
+```
+
+Диагностировать права на каждом компоненте пути удобно так:
+
+```bash
+namei -l /srv/my-site/long-processes/rebuild-index.job.php
+sudo -u pipeliner test -r /srv/my-site/long-processes/rebuild-index.job.php
+sudo -u pipeliner test -r /srv/my-site/long-processes/tasks/download.task.php
+```
+
+Job/task-файлам обычно не нужна запись со стороны worker. Запись выдаётся отдельно только на каталоги, которые реально изменяет конкретный таск. Например, для каталога импорта:
+
+```bash
+sudo groupadd --system --force site-jobs
+sudo usermod -aG site-jobs pipeliner
+sudo install -d -o deploy -g site-jobs -m 2770 /srv/my-site/storage/imports
+sudo systemctl restart php-pipeliner.service
+```
+
+Бит `2` в режиме `2770` включает setgid: новые файлы и подкаталоги наследуют группу `site-jobs`. Это удобнее и безопаснее, чем открывать запись на весь каталог сайта.
+
+В примере `deploy` — пользователь, которому принадлежит код сайта; его следует заменить реальным пользователем развёртывания на сервере.
+
+#### Redis, база данных и другие сервисы
+
+Для Redis по TCP пользователю нужны сетевой доступ и корректные ACL/пароль. Для Unix socket требуется доступ к самому сокету и проход по родительским каталогам; при стандартной установке Redis это обычно достигается добавлением worker в группу `redis`:
+
+```bash
+sudo usermod -aG redis pipeliner
+sudo systemctl restart php-pipeliner.service
+sudo -u pipeliner redis-cli -s /run/redis/redis-server.sock ping
+```
+
+Если PHP-FPM тоже ставит джобы через этот Unix socket, аналогичный доступ нужен пользователю `www-data`; после изменения групп необходимо перезапустить PHP-FPM. При TCP-подключении добавление в локальную группу `redis` не требуется.
+
+Права Linux на `var/runs/` не дают доступ к MySQL/PostgreSQL. Учётной записи БД, которую использует таск, следует выдать только необходимые таблицы и операции. Аналогично отдельно настраиваются SSH-ключи, API-токены и доступ к внешним каталогам.
+
+#### Чего делать не следует
+
+Не используйте рекурсивный `chmod 777`: он разрешает любому локальному пользователю изменять логи, подменять временные данные тасков и влиять на выполнение джоб.
 
 ```bash
 chmod -R 777 /opt/php-pipeliner/var
 ```
 
-Помимо `var/runs/`, worker должен иметь:
+Также не следует без необходимости делать worker владельцем исходного кода. Предпочтительная схема — `root` обновляет код, worker его читает, а запись имеет только в runtime и явно выделенных рабочих каталогах.
+
+Итоговый минимальный набор прав worker:
 
 - право чтения job- и task-файлов;
 - право запуска PHP;
 - доступ к Redis по TCP или к файлу Unix socket;
 - права на файлы, директории, БД и внешние сервисы, с которыми работают конкретные таски.
+
+#### Ротация stdout/stderr логов
+
+На Linux/Ubuntu worker ротирует вывод непосредственно во время выполнения таска. stdout и stderr обрабатываются независимо:
+
+```text
+task-0.out.log      текущий stdout
+task-0.out.log.1    последний архив stdout
+task-0.out.log.2    более старый архив stdout
+
+task-0.err.log      текущий stderr
+task-0.err.log.1    последний архив stderr
+task-0.err.log.2    более старый архив stderr
+```
+
+По умолчанию один файл ограничен 10 MiB и для каждого потока сохраняется пять архивов. Таким образом, один таск может занимать логами не более 60 MiB для stdout и 60 MiB для stderr. При создании `.1` прежние архивы сдвигаются, а самый старый удаляется.
+
+Настройки задаются в `worker.env`:
+
+```text
+PIPELINER_TASK_LOG_MAX_BYTES=10485760
+PIPELINER_TASK_LOG_MAX_ARCHIVES=5
+```
+
+`PIPELINER_TASK_LOG_MAX_BYTES=0` отключает ротацию и возвращает неограниченный рост текущего файла. Если размер положительный, а `PIPELINER_TASK_LOG_MAX_ARCHIVES=0`, при достижении границы старое содержимое удаляется без создания архивов.
+
+Ротация работает с произвольным бинарным выводом и не разрывает один полученный блок: worker делит его точно по границе размера. Ошибка открытия, записи или переименования лога останавливает дочерний процесс и переводит джобу в `blocked`, поскольку продолжать тяжёлую операцию без контролируемого журнала небезопасно. После retention-периода команда `cleanup` удаляет весь каталог запуска вместе с текущими логами и архивами.
+
+На Windows PHP не поддерживает необходимый неблокирующий режим для `proc_open` pipe. Поэтому используется совместимый прямой вывод в `task-N.out.log` и `task-N.err.log` без live-ротации; production-установка проекта рассчитана на Ubuntu/systemd.
 
 ## Мониторинг
 
@@ -452,6 +605,8 @@ PIPELINER_JOBS_DIRECTORY=/srv/my-site/long-processes
 PIPELINER_STALE_AFTER_SECONDS=60
 PIPELINER_CANCEL_POLL_MS=500
 PIPELINER_CANCEL_GRACE_SECONDS=3
+PIPELINER_TASK_LOG_MAX_BYTES=10485760
+PIPELINER_TASK_LOG_MAX_ARCHIVES=5
 PIPELINER_CLEANUP_DELAY_HOURS=24
 PIPELINER_CLEANUP_BATCH_SIZE=200
 PIPELINER_CLEANUP_MAX_RUNS=2000
@@ -648,6 +803,8 @@ PIPELINER_HEARTBEAT_SECONDS=10
 PIPELINER_STALE_AFTER_SECONDS=60
 PIPELINER_CANCEL_POLL_MS=500
 PIPELINER_CANCEL_GRACE_SECONDS=3
+PIPELINER_TASK_LOG_MAX_BYTES=10485760
+PIPELINER_TASK_LOG_MAX_ARCHIVES=5
 PIPELINER_CLEANUP_DELAY_HOURS=24
 PIPELINER_CLEANUP_BATCH_SIZE=200
 PIPELINER_CLEANUP_MAX_RUNS=2000
@@ -664,6 +821,8 @@ PIPELINER_HEARTBEAT_SECONDS=10
 PIPELINER_STALE_AFTER_SECONDS=60
 PIPELINER_CANCEL_POLL_MS=500
 PIPELINER_CANCEL_GRACE_SECONDS=3
+PIPELINER_TASK_LOG_MAX_BYTES=10485760
+PIPELINER_TASK_LOG_MAX_ARCHIVES=5
 PIPELINER_CLEANUP_DELAY_HOURS=24
 PIPELINER_CLEANUP_BATCH_SIZE=200
 PIPELINER_CLEANUP_MAX_RUNS=2000
@@ -813,6 +972,8 @@ stdout/stderr самого worker попадает в journal. stdout/stderr к�
 /opt/php-pipeliner/var/runs/<run-id>/task-N.out.log
 /opt/php-pipeliner/var/runs/<run-id>/task-N.err.log
 ```
+
+При достижении `PIPELINER_TASK_LOG_MAX_BYTES` рядом появляются архивы `.1`–`.N`, где `N` задаётся `PIPELINER_TASK_LOG_MAX_ARCHIVES`. Ротацию выполняет сам worker во время работы таска; отдельный logrotate/cron для этих файлов не требуется.
 
 ### 8. Что происходит при падении
 

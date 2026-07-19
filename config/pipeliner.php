@@ -40,6 +40,8 @@ return [
         'stale_after_seconds' => (int) $env('PIPELINER_STALE_AFTER_SECONDS', '60'),
         'cancel_poll_milliseconds' => (int) $env('PIPELINER_CANCEL_POLL_MS', '500'),
         'cancel_grace_seconds' => (int) $env('PIPELINER_CANCEL_GRACE_SECONDS', '3'),
+        'task_log_max_bytes' => (int) $env('PIPELINER_TASK_LOG_MAX_BYTES', '10485760'),
+        'task_log_max_archives' => (int) $env('PIPELINER_TASK_LOG_MAX_ARCHIVES', '5'),
     ],
     'cleanup' => [
         'delay_hours' => (int) $env('PIPELINER_CLEANUP_DELAY_HOURS', '24'),
