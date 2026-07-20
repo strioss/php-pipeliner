@@ -6,6 +6,7 @@ require_once dirname(__DIR__) . '/bootstrap.php';
 
 use Pipeliner\Application;
 use Pipeliner\Definition\JobDefinition;
+use Pipeliner\Definition\OutputReference;
 use Pipeliner\Definition\TaskDefinition;
 use Pipeliner\Exception\JobAlreadyActiveException;
 use Pipeliner\Exception\PipelinerException;
@@ -19,6 +20,7 @@ putenv('PIPELINER_TASK_LOG_MAX_ARCHIVES=3');
 
 $config = require dirname(__DIR__) . '/config/pipeliner.php';
 $app = Application::fromConfig($config);
+$null = PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null';
 
 /** Ждёт выполнения условия до тайм-аута, не блокируя проверяемый дочерний worker. */
 $waitUntil = static function (callable $condition, float $timeoutSeconds = 10.0): bool {
@@ -111,6 +113,120 @@ if (PHP_OS_FAMILY !== 'Windows') {
     echo "PASS stdout and stderr are rotated during large task output" . PHP_EOL;
 }
 
+$portProbe = stream_socket_server('tcp://127.0.0.1:0', $httpErrorNumber, $httpErrorMessage);
+assert(is_resource($portProbe), "Cannot reserve local HTTP test port: {$httpErrorNumber} {$httpErrorMessage}");
+$httpAddress = stream_socket_get_name($portProbe, false);
+assert(is_string($httpAddress));
+$httpPort = (int) substr((string) strrchr($httpAddress, ':'), 1);
+fclose($portProbe);
+$httpServer = null;
+try {
+    $httpServer = proc_open(
+        [PHP_BINARY, '-S', "127.0.0.1:{$httpPort}", __DIR__ . '/fixtures/http-router.php'],
+        [0 => ['file', $null, 'r'], 1 => ['file', $null, 'w'], 2 => ['file', $null, 'w']],
+        $httpServerPipes,
+        __DIR__,
+    );
+    assert(is_resource($httpServer));
+
+    /** Проверяет готовность тестового HTTP-сервера по TCP без отправки лишнего sitemap-запроса. */
+    $httpReady = $waitUntil(static function () use ($httpPort): bool {
+        $socket = @stream_socket_client("tcp://127.0.0.1:{$httpPort}", $number, $message, 0.1);
+        if (!is_resource($socket)) { return false; }
+        fclose($socket);
+
+        return true;
+    });
+    assert($httpReady);
+
+    $touchTasksDirectory = dirname(__DIR__) . '/jobs/tasks';
+    $touchSuccessRun = $app->dispatcher()->dispatchDefinition(new JobDefinition('touch-sitemap-success.job', __FILE__, [
+        new TaskDefinition('touch_sitemap.task', 'touch-sitemap', [
+            'url' => "http://127.0.0.1:{$httpPort}/redirect",
+            'timeout' => 5,
+            'max_redirects' => 3,
+            'accept_encoding' => 'gzip',
+        ]),
+        new TaskDefinition('get_sitemap.task', 'sitemap-file', [
+            'url' => new OutputReference('touch-sitemap.url'),
+            'timeout' => 5,
+            'max_redirects' => 3,
+            'accept_encoding' => 'gzip',
+            'max_bytes' => 1048576,
+        ]),
+        new TaskDefinition('count_words.task', 'word-count-file', [
+            'file' => new OutputReference('sitemap-file.path'),
+            'output_filename' => 'sitemap-word-count.json',
+            'max_input_bytes' => 1048576,
+        ]),
+    ], $touchTasksDirectory));
+    $app->worker()->run(true);
+    assert($app->monitor()->run($touchSuccessRun)->effectiveStatus === 'completed');
+    $touchKeys = new Keyspace((string) $config['redis']['prefix']);
+    $touchResultJson = $app->redis()->command(['HGET', $touchKeys->results($touchSuccessRun), 'touch-sitemap']);
+    $touchResult = json_decode((string) $touchResultJson, true, 512, JSON_THROW_ON_ERROR);
+    assert($touchResult['status_code'] === 200);
+    assert(str_contains((string) file_get_contents(dirname(__DIR__) . "/var/runs/{$touchSuccessRun}/task-0.out.log"), 'OK: HTTP 200'));
+    $sitemapResultJson = $app->redis()->command(['HGET', $touchKeys->results($touchSuccessRun), 'sitemap-file']);
+    $sitemapResult = json_decode((string) $sitemapResultJson, true, 512, JSON_THROW_ON_ERROR);
+    assert($sitemapResult['status_code'] === 200);
+    assert($sitemapResult['requested_encoding'] === 'gzip');
+    assert($sitemapResult['content_encoding'] === 'gzip');
+    assert($sitemapResult['bytes'] > 0);
+    assert(is_file($sitemapResult['path']));
+    assert(file_get_contents($sitemapResult['path']) === "<?xml version=\"1.0\"?><urlset/>");
+    assert(str_contains((string) file_get_contents(dirname(__DIR__) . "/var/runs/{$touchSuccessRun}/task-1.out.log"), 'downloaded'));
+    $wordCountResultJson = $app->redis()->command(['HGET', $touchKeys->results($touchSuccessRun), 'word-count-file']);
+    $wordCountResult = json_decode((string) $wordCountResultJson, true, 512, JSON_THROW_ON_ERROR);
+    assert($wordCountResult['word_count'] === 5);
+    assert($wordCountResult['source_path'] === $sitemapResult['path']);
+    assert($wordCountResult['filename'] === 'sitemap-word-count.json');
+    assert(is_file($wordCountResult['path']));
+    $wordCountFile = json_decode((string) file_get_contents($wordCountResult['path']), true, 512, JSON_THROW_ON_ERROR);
+    assert($wordCountFile['word_count'] === 5);
+    assert(str_contains((string) file_get_contents(dirname(__DIR__) . "/var/runs/{$touchSuccessRun}/task-2.out.log"), 'counted 5 words'));
+
+    $touchFailureRun = $app->dispatcher()->dispatchDefinition(new JobDefinition('touch-sitemap-failure.job', __FILE__, [
+        new TaskDefinition('touch_sitemap.task', 'touch-sitemap', [
+            'url' => "http://127.0.0.1:{$httpPort}/error",
+            'timeout' => 5,
+        ]),
+    ], $touchTasksDirectory));
+    $app->worker()->run(true);
+    $touchFailure = $app->monitor()->run($touchFailureRun);
+    assert($touchFailure->effectiveStatus === 'blocked');
+    assert(str_contains($touchFailure->data['error'] ?? '', 'expected HTTP 200, received HTTP 503'));
+    $touchFailureLog = (string) file_get_contents(dirname(__DIR__) . "/var/runs/{$touchFailureRun}/task-0.err.log");
+    assert(str_contains($touchFailureLog, 'touch_sitemap.task failed'));
+    assert(str_contains($touchFailureLog, 'HTTP 503'));
+    $app->recovery()->skip($touchFailureRun);
+
+    $downloadFailureRun = $app->dispatcher()->dispatchDefinition(new JobDefinition('get-sitemap-failure.job', __FILE__, [
+        new TaskDefinition('get_sitemap.task', 'sitemap-file', [
+            'url' => "http://127.0.0.1:{$httpPort}/truncated",
+            'timeout' => 5,
+            'max_bytes' => 1048576,
+        ]),
+    ], $touchTasksDirectory));
+    $app->worker()->run(true);
+    $downloadFailure = $app->monitor()->run($downloadFailureRun);
+    assert($downloadFailure->effectiveStatus === 'blocked');
+    assert(str_contains($downloadFailure->data['error'] ?? '', 'get_sitemap.task'));
+    assert(str_contains($downloadFailure->data['error'] ?? '', 'incomplete response'));
+    $downloadFailureLog = (string) file_get_contents(dirname(__DIR__) . "/var/runs/{$downloadFailureRun}/task-0.err.log");
+    assert(str_contains($downloadFailureLog, 'get_sitemap.task failed'));
+    assert(str_contains($downloadFailureLog, 'incomplete response'));
+    assert(glob(dirname(__DIR__) . "/var/runs/{$downloadFailureRun}/sitemap-*") === []);
+    $app->recovery()->skip($downloadFailureRun);
+
+    echo "PASS sitemap touch, download and word count pipeline handles success and failure" . PHP_EOL;
+} finally {
+    if (is_resource($httpServer)) {
+        if (proc_get_status($httpServer)['running']) { proc_terminate($httpServer, 9); }
+        proc_close($httpServer);
+    }
+}
+
 $badJob = new JobDefinition('failing.job', __FILE__, [
     new TaskDefinition('analyze-file.task', 'analyze-file', [
         'file' => dirname(__DIR__) . '/var/definitely-missing.file',
@@ -133,7 +249,6 @@ echo "PASS blocked run requires explicit retry or skip" . PHP_EOL;
 
 $cancellableJobFile = __DIR__ . '/fixtures/jobs/cancellable.job.php';
 $cancellableRun = $app->dispatcher()->dispatchFile($cancellableJobFile);
-$null = PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null';
 $workerProcess = null;
 $workerPipes = [];
 try {

@@ -651,25 +651,56 @@ namespace Pipeliner\Task {
     use function Pipeliner\Redis\hset;
     use function Pipeliner\Redis\map;
 
+    /**
+     * Передаёт выполняемому таску сведения о текущей попытке и служебные операции Pipeliner.
+     *
+     * Контекст создаётся TaskExecutor перед вызовом *.task.php. Его не следует создавать вручную
+     * или сохранять между запусками: объект связан с Redis-состоянием конкретного запуска.
+     */
     final readonly class TaskContext
     {
-        /** Создаёт контекст конкретной попытки таска с Redis и рабочей директорией. */
+        /**
+         * Создаёт контекст конкретной попытки таска с Redis и рабочей директорией запуска.
+         *
+         * @param string $runId Идентификатор запуска джобы; одинаков для всех её тасков и повторных попыток.
+         * @param string $taskRunId Уникальный идентификатор текущей попытки таска.
+         * @param string $directory Общая рабочая директория всех тасков этого запуска.
+         */
         public function __construct(private RespClient $redis, private Keyspace $keys, public string $runId, public string $taskRunId, private string $directory) {}
-        /** Возвращает изолированную рабочую директорию текущего запуска. */
+        /**
+         * Возвращает рабочую директорию текущего запуска для временных и результирующих файлов.
+         *
+         * Директория общая для последовательных тасков одной джобы и сохраняется при retry.
+         * После retention-периода она удаляется командой cleanup, поэтому не является постоянным хранилищем.
+         */
         public function workDirectory(): string { return $this->directory; }
-        /** Проверяет наличие запроса отмены, чтобы таск мог корректно завершить собственные внешние операции. */
+        /**
+         * Возвращает true, если для текущего запуска запрошена отмена.
+         *
+         * Каждый вызов читает Redis. Долгому таску следует проверять отмену между порциями работы,
+         * самостоятельно закрывая файлы, транзакции и созданные им дочерние процессы.
+         */
         public function cancellationRequested(): bool
         {
             $requestedAt = $this->redis->command(['HGET', $this->keys->run($this->runId), 'cancel_requested_at']);
 
             return $requestedAt !== null && $requestedAt !== '';
         }
-        /** Выбрасывает специальное исключение, если для текущей джобы запрошена отмена. */
+        /**
+         * Выбрасывает TaskCancelledException, если для текущего запуска запрошена отмена.
+         *
+         * Исключение не следует подавлять: для освобождения локальных ресурсов используйте finally.
+         */
         public function throwIfCancellationRequested(): void
         {
             if ($this->cancellationRequested()) { throw new TaskCancelledException("Run cancellation requested: {$this->runId}"); }
         }
-        /** Сохраняет процент и сообщение прогресса в состоянии и потоке событий запуска. */
+        /**
+         * Сохраняет прогресс текущего таска в Redis Hash запуска и добавляет событие progress в Redis Stream.
+         *
+         * Процент автоматически ограничивается диапазоном 0..100. Сообщение видно через Monitor,
+         * поэтому оно должно быть коротким и не содержать паролей, токенов и других секретов.
+         */
         public function progress(int $percent, string $message = ''): void
         {
             $percent = max(0, min(100, $percent)); $now = (int) floor(microtime(true) * 1000);

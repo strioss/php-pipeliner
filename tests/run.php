@@ -40,6 +40,30 @@ static function (): void {
     assert($job->name === 'getsite.job');
 });
 
+$test('update cache job declares sitemap touch, download and word count tasks',
+/** Проверяет имя джобы, последовательность тасков и передачу результатов между тремя шагами. */
+static function (): void {
+    $job = require dirname(__DIR__) . '/jobs/update_cache_all.job.php';
+    assert($job instanceof JobDefinition);
+    assert($job->name === 'update_cache_all.job');
+    assert(count($job->tasks) === 3);
+    assert($job->tasks[0]->name === 'touch_sitemap.task');
+    assert($job->tasks[0]->id === 'touch-sitemap');
+    assert($job->tasks[0]->input['url'] === 'https://example.com/sitemap.xml');
+    assert($job->tasks[0]->input['timeout'] === 60);
+    assert($job->tasks[0]->input['accept_encoding'] === 'gzip');
+    assert($job->tasks[1]->name === 'get_sitemap.task');
+    assert($job->tasks[1]->id === 'sitemap-file');
+    assert($job->tasks[1]->input['url'] instanceof OutputReference);
+    assert($job->tasks[1]->input['url']->path === 'touch-sitemap.url');
+    assert($job->tasks[1]->input['accept_encoding'] === 'gzip');
+    assert($job->tasks[2]->name === 'count_words.task');
+    assert($job->tasks[2]->id === 'word-count-file');
+    assert($job->tasks[2]->input['file'] instanceof OutputReference);
+    assert($job->tasks[2]->input['file']->path === 'sitemap-file.path');
+    assert($job->tasks[2]->input['output_filename'] === 'sitemap-word-count.json');
+});
+
 $failures = 0;
 foreach ($tests as $name => $callback) {
     try {

@@ -81,6 +81,8 @@ PHP_VERSION="$(php -r 'echo PHP_VERSION;')"
 PHP_BINARY="$(command -v php)"
 php -r 'exit(function_exists("proc_open") ? 0 : 1);' \
     || fail "В PHP ${PHP_VERSION} недоступна функция proc_open(), необходимая для запуска тасков."
+php -r 'exit(extension_loaded("zlib") ? 0 : 1);' \
+    || fail "В PHP ${PHP_VERSION} недоступно ext-zlib, необходимое для распаковки gzip-ответов sitemap."
 log "PHP ${PHP_VERSION}: ${PHP_BINARY}"
 
 require_command redis-server 'redis-server'
