@@ -83,8 +83,6 @@ php -r 'exit(function_exists("proc_open") ? 0 : 1);' \
     || fail "В PHP ${PHP_VERSION} недоступна функция proc_open(), необходимая для запуска тасков."
 php -r 'exit(extension_loaded("zlib") ? 0 : 1);' \
     || fail "В PHP ${PHP_VERSION} недоступно ext-zlib, необходимое для распаковки gzip-ответов sitemap."
-php -r 'exit(extension_loaded("gd") && function_exists("imageavif") ? 0 : 1);' \
-    || fail "В PHP ${PHP_VERSION} недоступно ext-gd с поддержкой AVIF. Установите php-gd с поддержкой imageavif()."
 log "PHP ${PHP_VERSION}: ${PHP_BINARY}"
 
 require_command redis-server 'redis-server'
@@ -98,6 +96,7 @@ require_command install 'coreutils'
 require_command find 'findutils'
 require_command tar 'tar'
 require_command runuser 'util-linux'
+require_command avifenc 'libavif-bin'
 
 log "Redis: $(redis-server --version)"
 

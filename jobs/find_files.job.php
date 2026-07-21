@@ -30,7 +30,7 @@ require_once dirname(__DIR__) . '/bootstrap.php';
  * - find_files.task не зависит от результатов других тасков;
  * - convert_files_to_avif.task получает путь к списку через found-files.manifest_path;
  * - обе таски загружаются из соседней с этим job-файлом директории tasks/;
- * - для конвертации PHP CLI должен иметь ext-gd с поддержкой imageavif();
+ * - для конвертации в PATH пользователя worker должна быть доступна команда avifenc;
  * - при недоступном каталоге, ошибке конвертации или превышении тайм-аута таск выбрасывает исключение,
  *   worker переводит find_files.job в blocked и не запускает следующие таски.
  */
@@ -53,6 +53,8 @@ return job(__FILE__, [
             'files' => result('found-files.manifest_path'),
             // Ограничение применяется отдельно к конвертации каждого файла.
             'timeout_seconds' => 240,
+            // Можно заменить на абсолютный путь: ['/usr/bin/avifenc'].
+            'avifenc_command' => ['avifenc'],
         ],
     ),
 ]);

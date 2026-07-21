@@ -83,6 +83,7 @@ static function (): void {
     assert($job->tasks[1]->input['files'] instanceof OutputReference);
     assert($job->tasks[1]->input['files']->path === 'found-files.manifest_path');
     assert($job->tasks[1]->input['timeout_seconds'] === 240);
+    assert($job->tasks[1]->input['avifenc_command'] === ['avifenc']);
 });
 
 $test('find files task recursively writes a sorted manifest',
@@ -148,9 +149,8 @@ static function (): void {
 });
 
 $test('convert files to avif task converts manifest files',
-/** Конвертирует тестовый PNG дочерним процессом и проверяет AVIF и результирующий манифест. */
+/** Проверяет точный вызов avifenc, публикацию результата и результирующий манифест. */
 static function (): void {
-    assert(function_exists('imageavif'));
     $temporaryRoot = sys_get_temp_dir() . '/php-pipeliner-avif-' . bin2hex(random_bytes(8));
     $sourceDirectory = $temporaryRoot . '/source';
     $workDirectory = $temporaryRoot . '/work';
@@ -163,14 +163,8 @@ static function (): void {
     $externalTaskPath = $externalTasksDirectory . '/convert_files_to_avif.task.php';
     assert(copy(dirname(__DIR__) . '/jobs/tasks/convert_files_to_avif.task.php', $externalTaskPath));
 
-    $sourcePath = $sourceDirectory . '/sample.png';
-    $sourceImage = imagecreatetruecolor(8, 8);
-    assert($sourceImage !== false);
-    $background = imagecolorallocate($sourceImage, 32, 96, 160);
-    assert($background !== false);
-    assert(imagefill($sourceImage, 0, 0, $background));
-    assert(imagepng($sourceImage, $sourcePath));
-    imagedestroy($sourceImage);
+    $sourcePath = $sourceDirectory . '/sample.jpg';
+    assert(file_put_contents($sourcePath, 'fake source image') !== false);
 
     $sourceManifestPath = $temporaryRoot . '/found-files.json';
     assert(file_put_contents($sourceManifestPath, json_encode([
@@ -202,22 +196,38 @@ static function (): void {
 
     $outputPath = $sourcePath . '.avif';
     $resultManifestPath = $workDirectory . '/converted-files.json';
+    $fakeAvifencPath = __DIR__ . '/fixtures/fake-avifenc.php';
+    $avifencOptions = [
+        '--min', '30',
+        '--max', '45',
+        '--speed', '3',
+        '--jobs', '4',
+        '--yuv', '420',
+        '-d', '8',
+        '--codec', 'aom',
+    ];
     try {
         // Загружается копия из соседней с внешней джобой tasks/, а не файл из корня Pipeliner.
         $task = require $externalTaskPath;
         $result = $task(
             $createContext('avif-test-first'),
-            ['files' => $sourceManifestPath, 'timeout_seconds' => 240],
+            [
+                'files' => $sourceManifestPath,
+                'timeout_seconds' => 240,
+                'avifenc_command' => [PHP_BINARY, $fakeAvifencPath],
+            ],
         );
         assert($result['manifest_path'] === $resultManifestPath);
         assert($result['source_count'] === 1);
         assert($result['converted_count'] === 1);
         assert($result['skipped_existing_count'] === 0);
         assert($result['timeout_seconds'] === 240);
+        assert($result['encoder_options'] === $avifencOptions);
         assert(is_file($outputPath));
-        $imageInfo = getimagesize($outputPath);
-        assert(is_array($imageInfo));
-        assert(($imageInfo['mime'] ?? null) === 'image/avif');
+        $encoderPayload = json_decode((string) file_get_contents($outputPath), true, 512, JSON_THROW_ON_ERROR);
+        assert($encoderPayload['options'] === $avifencOptions);
+        assert($encoderPayload['source_path'] === realpath($sourcePath));
+        assert($encoderPayload['source_sha256'] === hash_file('sha256', $sourcePath));
 
         $manifest = json_decode((string) file_get_contents($resultManifestPath), true, 512, JSON_THROW_ON_ERROR);
         assert($manifest['converted_count'] === 1);
@@ -231,7 +241,11 @@ static function (): void {
         assert($existingHash !== false);
         $secondResult = $task(
             $createContext('avif-test-second'),
-            ['files' => [$sourcePath], 'timeout_seconds' => 240],
+            [
+                'files' => [$sourcePath],
+                'timeout_seconds' => 240,
+                'avifenc_command' => [PHP_BINARY, $fakeAvifencPath],
+            ],
         );
         assert($secondResult['converted_count'] === 0);
         assert($secondResult['skipped_existing_count'] === 1);

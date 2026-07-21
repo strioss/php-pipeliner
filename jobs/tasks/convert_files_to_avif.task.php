@@ -4,96 +4,43 @@ declare(strict_types=1);
 
 use Pipeliner\Task\TaskContext;
 
-/*
- * Режим одиночной конвертации.
- *
- * Основная callable-таска ниже запускает этот же файл новым PHP-процессом с флагом
- * --convert-one. Отдельный процесс нужен для настоящего тайм-аута на одно изображение:
- * если GD или AVIF-encoder зависнет, родительская таска сможет завершить только этот процесс.
- * Использование текущего __FILE__ не привязывает таску к cwd или корневому bin/, поэтому
- * внешнюю джобу можно переносить вместе с соседней директорией tasks/.
- */
-if (PHP_SAPI === 'cli' && ($argv[1] ?? null) === '--convert-one') {
-    // Этап 1. Проверяем внутренний CLI-контракт: источник, временный файл назначения и качество.
-    if ($argc !== 5) {
-        fwrite(STDERR, "Usage: php convert_files_to_avif.task.php --convert-one <source> <destination> <quality>\n");
-        exit(2);
-    }
-
-    $sourcePath = (string) $argv[2];
-    $destinationPath = (string) $argv[3];
-    $quality = filter_var($argv[4], FILTER_VALIDATE_INT, [
-        'options' => ['min_range' => 0, 'max_range' => 100],
-    ]);
-
-    // Этап 2. Отбрасываем некорректные параметры до чтения и декодирования изображения.
-    if ($quality === false) {
-        fwrite(STDERR, "AVIF quality must be an integer from 0 to 100.\n");
-        exit(2);
-    }
-    if (!function_exists('imagecreatefromstring') || !function_exists('imageavif')) {
-        fwrite(STDERR, "PHP ext-gd with AVIF support is required.\n");
-        exit(2);
-    }
-    if (!is_file($sourcePath) || !is_readable($sourcePath)) {
-        fwrite(STDERR, "Source image is not readable: {$sourcePath}\n");
-        exit(2);
-    }
-    if ($sourcePath === $destinationPath) {
-        fwrite(STDERR, "Source and destination paths must be different.\n");
-        exit(2);
-    }
-
-    // Этап 3. Читаем исходник и просим GD определить формат по содержимому, а не по расширению.
-    $contents = @file_get_contents($sourcePath);
-    if ($contents === false) {
-        fwrite(STDERR, "Cannot read source image: {$sourcePath}\n");
-        exit(1);
-    }
-    $image = @imagecreatefromstring($contents);
-    unset($contents);
-    if ($image === false) {
-        fwrite(STDERR, "Unsupported or invalid source image: {$sourcePath}\n");
-        exit(1);
-    }
-
-    // Этап 4. Сохраняем альфа-канал и кодируем изображение во временный AVIF-файл.
-    // Родительская таска ещё не публикует этот путь как окончательный результат.
-    try {
-        imagealphablending($image, true);
-        imagesavealpha($image, true);
-        if (!@imageavif($image, $destinationPath, $quality)) {
-            fwrite(STDERR, "Cannot encode AVIF image: {$sourcePath}\n");
-            exit(1);
-        }
-    } finally {
-        imagedestroy($image);
-    }
-
-    // Этап 5. Проверяем, что encoder действительно создал непустой файл, и завершаем процесс.
-    $bytes = @filesize($destinationPath);
-    if ($bytes === false || $bytes <= 0) {
-        fwrite(STDERR, "AVIF encoder did not create a non-empty file: {$destinationPath}\n");
-        exit(1);
-    }
-
-    fwrite(STDOUT, "Converted {$sourcePath} to AVIF ({$bytes} bytes).\n");
-    exit(0);
-}
-
 /**
- * Конвертирует список изображений в AVIF отдельным ограниченным по времени процессом на файл.
+ * Конвертирует список изображений системной командой avifenc, запуская отдельный
+ * ограниченный по времени процесс для каждого файла.
  *
- * Вход: files (list<string> или путь к JSON-манифесту find_files.task), timeout_seconds, quality.
+ * Вход: files (list<string> или путь к JSON-манифесту find_files.task), timeout_seconds,
+ * avifenc_command (непустой list<string>, по умолчанию ['avifenc']).
  * Выход: manifest_path, manifest_filename, manifest_bytes, source_count, converted_count,
- * skipped_existing_count, timeout_seconds, quality.
+ * skipped_existing_count, timeout_seconds, encoder_command, encoder_options.
  */
 return static function (TaskContext $context, array $input): array {
     // Этап 1. Нормализуем общие настройки запуска.
-    // Тайм-аут применяется отдельно к каждому файлу, а качество ограничивается диапазоном GD 0..100.
+    // Тайм-аут применяется отдельно к каждому файлу. Команда задаётся списком аргументов,
+    // чтобы при необходимости указать абсолютный путь, не собирая небезопасную shell-строку.
     $filesInput = $input['files'] ?? null;
     $timeoutSeconds = max(1, (int) ($input['timeout_seconds'] ?? 240));
-    $quality = max(0, min(100, (int) ($input['quality'] ?? 80)));
+    $avifencCommand = $input['avifenc_command'] ?? ['avifenc'];
+    if (!is_array($avifencCommand) || !array_is_list($avifencCommand) || $avifencCommand === []) {
+        throw new InvalidArgumentException('convert_files_to_avif.task avifenc_command must be a non-empty list.');
+    }
+    foreach ($avifencCommand as $argument) {
+        if (!is_string($argument) || trim($argument) === '') {
+            throw new InvalidArgumentException(
+                'convert_files_to_avif.task avifenc_command must contain non-empty strings.',
+            );
+        }
+    }
+
+    // Параметры полностью повторяют проверенную команду из picsconverter.php.
+    $avifencOptions = [
+        '--min', '30',
+        '--max', '45',
+        '--speed', '3',
+        '--jobs', '4',
+        '--yuv', '420',
+        '-d', '8',
+        '--codec', 'aom',
+    ];
 
     // Этап 2. Получаем список файлов.
     // Для небольшого набора разрешён прямой list<string>; большой список передаётся путём
@@ -129,9 +76,8 @@ return static function (TaskContext $context, array $input): array {
     }
     $files = array_keys($uniqueFiles);
 
-    // Этап 4. Сохраняем путь именно к текущему task-файлу: дочерний режим --convert-one
-    // будет работать и для таски из /srv/site/job/tasks/, независимо от каталога Pipeliner.
-    $converterPath = __FILE__;
+    // Этап 4. Проверяем возможность запуска внешнего encoder.
+    // Имя avifenc разрешается через PATH пользователя worker; cwd и расположение джобы не важны.
     if (!function_exists('proc_open')) {
         throw new RuntimeException('convert_files_to_avif.task requires proc_open().');
     }
@@ -145,7 +91,7 @@ return static function (TaskContext $context, array $input): array {
         $status = proc_get_status($process);
         if (!$status['running']) { return; }
 
-        // Мягкая остановка позволяет GD корректно закрыть открытые ресурсы, если процесс отвечает.
+        // Мягкая остановка позволяет avifenc корректно закрыть открытые ресурсы, если процесс отвечает.
         proc_terminate($process);
         $deadline = hrtime(true) + 1_000_000_000;
         do {
@@ -216,31 +162,42 @@ return static function (TaskContext $context, array $input): array {
         $timedOut = false;
         $lastStatus = null;
         $executionError = null;
+        $stdout = '';
+        $stderr = '';
+        $nonBlockingStdout = false;
+        $nonBlockingStderr = false;
 
         try {
-            // Этап 6.5. Запускаем текущий task-файл напрямую массивом аргументов, без shell.
-            // stdout/stderr остаются короткими служебными потоками и читаются после завершения.
+            // Этап 6.5. Запускаем avifenc напрямую массивом аргументов, без shell.
+            // В итоге выполняется эквивалент команды из picsconverter.php:
+            // avifenc --min 30 --max 45 --speed 3 --jobs 4 --yuv 420 -d 8 --codec aom <in> <out>
             $process = proc_open(
-                [PHP_BINARY, $converterPath, '--convert-one', $resolvedSourcePath, $temporaryPath, (string) $quality],
+                [...$avifencCommand, ...$avifencOptions, $resolvedSourcePath, $temporaryPath],
                 [
                     0 => ['pipe', 'r'],
                     1 => ['pipe', 'w'],
                     2 => ['pipe', 'w'],
                 ],
                 $pipes,
-                dirname($converterPath),
+                dirname($resolvedSourcePath),
             );
             if (!is_resource($process)) {
                 throw new RuntimeException("convert_files_to_avif.task cannot start converter for: {$resolvedSourcePath}");
             }
             fclose($pipes[0]);
             unset($pipes[0]);
+            // На production Linux неблокирующее чтение не даёт avifenc зависнуть при заполнении
+            // буфера stdout/stderr. Если платформа не поддерживает режим, остаток читается после exit.
+            $nonBlockingStdout = @stream_set_blocking($pipes[1], false);
+            $nonBlockingStderr = @stream_set_blocking($pipes[2], false);
 
             // Этап 6.6. Наблюдаем за процессом до завершения, тайм-аута или отмены всей джобы.
             // hrtime() используется как монотонные часы и не зависит от перевода системного времени.
             $deadline = $startedAt + $timeoutSeconds * 1_000_000_000;
             $nextCancellationCheck = $startedAt + 1_000_000_000;
             while (true) {
+                if ($nonBlockingStdout) { $stdout .= (string) stream_get_contents($pipes[1]); }
+                if ($nonBlockingStderr) { $stderr .= (string) stream_get_contents($pipes[2]); }
                 $lastStatus = proc_get_status($process);
                 if (!$lastStatus['running']) { break; }
 
@@ -266,8 +223,8 @@ return static function (TaskContext $context, array $input): array {
 
         // Этап 6.7. После остановки процесса собираем диагностический вывод, закрываем pipe
         // и определяем exit code. Эти данные попадут в исключение и stderr-лог таски при ошибке.
-        $stdout = isset($pipes[1]) && is_resource($pipes[1]) ? stream_get_contents($pipes[1]) : '';
-        $stderr = isset($pipes[2]) && is_resource($pipes[2]) ? stream_get_contents($pipes[2]) : '';
+        $stdout .= isset($pipes[1]) && is_resource($pipes[1]) ? (string) stream_get_contents($pipes[1]) : '';
+        $stderr .= isset($pipes[2]) && is_resource($pipes[2]) ? (string) stream_get_contents($pipes[2]) : '';
         foreach ($pipes as $pipe) {
             if (is_resource($pipe)) { fclose($pipe); }
         }
@@ -379,7 +336,8 @@ return static function (TaskContext $context, array $input): array {
         'converted_count' => $convertedCount,
         'skipped_existing_count' => $skippedExistingCount,
         'timeout_seconds' => $timeoutSeconds,
-        'quality' => $quality,
+        'encoder_command' => $avifencCommand,
+        'encoder_options' => $avifencOptions,
         'files' => $processed,
     ];
     $json = json_encode(
@@ -441,6 +399,7 @@ return static function (TaskContext $context, array $input): array {
         'converted_count' => $convertedCount,
         'skipped_existing_count' => $skippedExistingCount,
         'timeout_seconds' => $timeoutSeconds,
-        'quality' => $quality,
+        'encoder_command' => $avifencCommand,
+        'encoder_options' => $avifencOptions,
     ];
 };
