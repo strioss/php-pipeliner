@@ -224,6 +224,7 @@ $context->progress(50, 'Обработана половина');
 install.sh
 uninstall.sh
 bootstrap.php
+picsconverter.php
 bin/
     pipeliner.php
     task-process.php
@@ -251,10 +252,12 @@ tests/
     run.php
     integration.php
     fixtures/
+        fake-avifenc.php
 var/
     runs/
 README.md
 PROJECT_CONTEXT.md
+USER_REQUESTS.md
 ```
 
 Пустые каталоги модулей и пустой каталог `lua/` были удалены. Большая часть внутренней реализации пока находится в одном `src/Pipeliner.php`.
@@ -288,7 +291,20 @@ php -d zend.assertions=1 -d assert.exception=1 tests/run.php
 - PHP CLI при последней проверке: 8.4.19.
 - Docker доступен.
 - Исполняемый режим `100755` для `install.sh`, `bin/pipeliner.php` и примера джобы зафиксирован в Git.
+- Исходный `uninstall.sh` хранится в Git с режимом `100644`; `install.sh` назначает установленной копии режим `0750`. До установки его можно запускать как `sudo bash uninstall.sh` либо отдельно назначить executable bit в Git.
 - Настройка Unix socket добавлена, но полноценный end-to-end тест socket-транспорта на Windows невозможен.
+
+## Контрольная точка перед продолжительным перерывом — 2026-07-21
+
+- Последняя известная чистая база перед обновлением этого контекста: commit `2516562` (`add uninstall.sh`).
+- История пользовательских требований сохранена в `USER_REQUESTS.md`, включая создание поисковой/AVIF-джобы, переход на `avifenc`, проверку существующего `.avif` и разработку безопасного деинсталлятора.
+- `find_files.job.php` можно запускать из любой директории; обе его таски разрешаются относительно каталога самой джобы через соседний каталог `tasks/`.
+- AVIF-конвертация повторяет параметры `picsconverter.php`, создаёт `source.ext.avif` рядом с исходником, не перезаписывает существующий результат и ограничивает каждый процесс `avifenc` отдельным тайм-аутом.
+- `install.sh` проверяет наличие `avifenc`, PHP-файлы и shell-скрипты, устанавливает `uninstall.sh` и сохраняет installation marker для безопасного решения об удалении сервисной учётной записи.
+- `uninstall.sh` останавливает systemd worker и деревья задач, удаляет cron/unit/config/runtime и Redis namespace проекта, но не удаляет Redis server или общие системные пакеты. Для предварительного просмотра использовать `--dry-run`; для сохранения Redis — `--keep-redis`.
+- Последние успешные проверки: `bash -n install.sh uninstall.sh`, `uninstall.sh --help`, lint всех PHP-файлов, `php -d zend.assertions=1 -d assert.exception=1 tests/run.php` и `git diff --check`.
+- `shellcheck` в Windows-среде отсутствовал. Реальный запуск `uninstall.sh` против systemd/cron/Redis намеренно не выполнялся, поскольку текущая среда Windows и такая проверка удалила бы установленный проект. Это остаётся обязательной проверкой на отдельной тестовой Ubuntu/Debian-системе.
+- Пользовательский `picsconverter.php` сохранён в корне как эталон параметров `avifenc`; тестовая имитация encoder находится в `tests/fixtures/fake-avifenc.php`.
 
 ## Известные ограничения и технический долг
 
@@ -300,10 +316,12 @@ php -d zend.assertions=1 -d assert.exception=1 tests/run.php
 
 ## Как продолжить работу после перерыва
 
-1. Прочитать этот файл и `README.md`.
-2. Проверить `php -v`; требуется PHP 8.3 или новее.
-3. Выполнить lint всех PHP-файлов и `tests/run.php`.
-4. Запустить временный Redis и `tests/integration.php`.
-5. Перед изменением диспетчеризации повторно проверить критические инварианты уникальности джобы.
-6. После интеграционных тестов удалить созданные `var/runs/<run-id>`.
-7. Обновить этот файл, если меняются публичный API, состояния, Redis-схема или ключевые архитектурные решения.
+1. Прочитать `PROJECT_CONTEXT.md`, `USER_REQUESTS.md` и соответствующие разделы `README.md`.
+2. Выполнить `git status --short` и изучить все незакоммиченные изменения, не перезаписывая их.
+3. Проверить `php -v`; требуется PHP 8.3 или новее.
+4. Выполнить `bash -n install.sh uninstall.sh`, lint всех PHP-файлов и `tests/run.php`.
+5. Запустить временный Redis и `tests/integration.php`.
+6. На отдельной тестовой Ubuntu/Debian-машине проверить `install.sh`, `uninstall.sh --dry-run`, обычное удаление и варианты `--keep-redis`/`--keep-service-account`.
+7. Перед изменением диспетчеризации повторно проверить критические инварианты уникальности джобы.
+8. После интеграционных тестов удалить созданные `var/runs/<run-id>`.
+9. Обновить этот файл, если меняются публичный API, состояния, Redis-схема или ключевые архитектурные решения.
