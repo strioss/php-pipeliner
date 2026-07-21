@@ -8,6 +8,9 @@ use Pipeliner\Definition\DefinitionCodec;
 use Pipeliner\Definition\JobDefinition;
 use Pipeliner\Definition\OutputReference;
 use Pipeliner\Definition\TaskDefinition;
+use Pipeliner\Redis\Keyspace;
+use Pipeliner\Redis\RespClient;
+use Pipeliner\Task\TaskContext;
 
 $tests = [];
 
@@ -62,6 +65,198 @@ static function (): void {
     assert($job->tasks[2]->input['file'] instanceof OutputReference);
     assert($job->tasks[2]->input['file']->path === 'sitemap-file.path');
     assert($job->tasks[2]->input['output_filename'] === 'sitemap-word-count.json');
+});
+
+$test('find files job declares search and AVIF conversion tasks',
+/** Проверяет параметры поиска и передачу его манифеста AVIF-конвертеру. */
+static function (): void {
+    $job = require dirname(__DIR__) . '/jobs/find_files.job.php';
+    assert($job instanceof JobDefinition);
+    assert($job->name === 'find_files.job');
+    assert(count($job->tasks) === 2);
+    assert($job->tasks[0]->name === 'find_files.task');
+    assert($job->tasks[0]->id === 'found-files');
+    assert($job->tasks[0]->input['path'] === dirname(__DIR__));
+    assert($job->tasks[0]->input['extension'] === 'jpg');
+    assert($job->tasks[1]->name === 'convert_files_to_avif.task');
+    assert($job->tasks[1]->id === 'converted-files');
+    assert($job->tasks[1]->input['files'] instanceof OutputReference);
+    assert($job->tasks[1]->input['files']->path === 'found-files.manifest_path');
+    assert($job->tasks[1]->input['timeout_seconds'] === 240);
+});
+
+$test('find files task recursively writes a sorted manifest',
+/** Выполняет таск на временном дереве и проверяет созданный JSON-манифест. */
+static function (): void {
+    $temporaryRoot = sys_get_temp_dir() . '/php-pipeliner-find-files-' . bin2hex(random_bytes(8));
+    $scanRoot = $temporaryRoot . '/scan';
+    $nestedDirectory = $scanRoot . '/nested';
+    $workDirectory = $temporaryRoot . '/work';
+    assert(mkdir($nestedDirectory, 0770, true));
+    assert(mkdir($workDirectory, 0770, true));
+
+    $upperCaseFile = $scanRoot . '/alpha.PHP';
+    $nestedFile = $nestedDirectory . '/beta.php';
+    $ignoredFile = $nestedDirectory . '/ignored.txt';
+    assert(file_put_contents($upperCaseFile, '<?php') !== false);
+    assert(file_put_contents($nestedFile, '<?php') !== false);
+    assert(file_put_contents($ignoredFile, 'ignored') !== false);
+
+    $sockets = stream_socket_pair(STREAM_PF_INET, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+    assert($sockets !== false);
+    $redis = new RespClient([
+        'connect_timeout' => 1.0,
+        'read_timeout' => 1.0,
+    ]);
+    $socketProperty = new ReflectionProperty($redis, 'socket');
+    $socketProperty->setValue($redis, $sockets[0]);
+
+    // Ответы для cancellation check, progress 5%, cancellation check, progress 80% и progress 100%.
+    $responses = "$-1\r\n:1\r\n$3\r\n1-0\r\n"
+        . "$-1\r\n:1\r\n$3\r\n1-1\r\n"
+        . ":1\r\n$3\r\n1-2\r\n";
+    assert(fwrite($sockets[1], $responses) === strlen($responses));
+
+    $manifestPath = $workDirectory . '/found-files.json';
+    try {
+        $task = require dirname(__DIR__) . '/jobs/tasks/find_files.task.php';
+        $result = $task(
+            new TaskContext($redis, new Keyspace('find-files-test'), 'test-run', 'test-task-run', $workDirectory),
+            ['path' => $scanRoot, 'extension' => '.php'],
+        );
+        assert($result['manifest_path'] === $manifestPath);
+        assert($result['file_count'] === 2);
+        assert(is_file($manifestPath));
+
+        $manifest = json_decode((string) file_get_contents($manifestPath), true, 512, JSON_THROW_ON_ERROR);
+        $expectedFiles = [realpath($upperCaseFile), realpath($nestedFile)];
+        sort($expectedFiles, SORT_STRING);
+        assert($manifest['root_path'] === realpath($scanRoot));
+        assert($manifest['extension'] === 'php');
+        assert($manifest['file_count'] === 2);
+        assert($manifest['files'] === $expectedFiles);
+    } finally {
+        $redis->close();
+        if (is_resource($sockets[1])) { fclose($sockets[1]); }
+        foreach ([$manifestPath, $upperCaseFile, $nestedFile, $ignoredFile] as $path) {
+            if (is_file($path)) { unlink($path); }
+        }
+        foreach ([$nestedDirectory, $scanRoot, $workDirectory, $temporaryRoot] as $directory) {
+            if (is_dir($directory)) { rmdir($directory); }
+        }
+    }
+});
+
+$test('convert files to avif task converts manifest files',
+/** Конвертирует тестовый PNG дочерним процессом и проверяет AVIF и результирующий манифест. */
+static function (): void {
+    assert(function_exists('imageavif'));
+    $temporaryRoot = sys_get_temp_dir() . '/php-pipeliner-avif-' . bin2hex(random_bytes(8));
+    $sourceDirectory = $temporaryRoot . '/source';
+    $workDirectory = $temporaryRoot . '/work';
+    $externalJobDirectory = $temporaryRoot . '/external-job';
+    $externalTasksDirectory = $externalJobDirectory . '/tasks';
+    assert(mkdir($sourceDirectory, 0770, true));
+    assert(mkdir($workDirectory, 0770, true));
+    assert(mkdir($externalTasksDirectory, 0770, true));
+
+    $externalTaskPath = $externalTasksDirectory . '/convert_files_to_avif.task.php';
+    assert(copy(dirname(__DIR__) . '/jobs/tasks/convert_files_to_avif.task.php', $externalTaskPath));
+
+    $sourcePath = $sourceDirectory . '/sample.png';
+    $sourceImage = imagecreatetruecolor(8, 8);
+    assert($sourceImage !== false);
+    $background = imagecolorallocate($sourceImage, 32, 96, 160);
+    assert($background !== false);
+    assert(imagefill($sourceImage, 0, 0, $background));
+    assert(imagepng($sourceImage, $sourcePath));
+    imagedestroy($sourceImage);
+
+    $sourceManifestPath = $temporaryRoot . '/found-files.json';
+    assert(file_put_contents($sourceManifestPath, json_encode([
+        'files' => [$sourcePath],
+    ], JSON_THROW_ON_ERROR)) !== false);
+
+    $redisClients = [];
+    $peerSockets = [];
+    /** Создаёт TaskContext с ответами для двух cancellation check и четырёх обновлений прогресса. */
+    $createContext = static function (string $prefix) use (&$redisClients, &$peerSockets, $workDirectory): TaskContext {
+        $sockets = stream_socket_pair(STREAM_PF_INET, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+        assert($sockets !== false);
+        $redis = new RespClient([
+            'connect_timeout' => 1.0,
+            'read_timeout' => 1.0,
+        ]);
+        $socketProperty = new ReflectionProperty($redis, 'socket');
+        $socketProperty->setValue($redis, $sockets[0]);
+        $responses = "$-1\r\n:1\r\n$3\r\n2-0\r\n"
+            . "$-1\r\n:1\r\n$3\r\n2-1\r\n"
+            . ":1\r\n$3\r\n2-2\r\n"
+            . ":1\r\n$3\r\n2-3\r\n";
+        assert(fwrite($sockets[1], $responses) === strlen($responses));
+        $redisClients[] = $redis;
+        $peerSockets[] = $sockets[1];
+
+        return new TaskContext($redis, new Keyspace($prefix), 'test-run', 'test-task-run', $workDirectory);
+    };
+
+    $outputPath = $sourcePath . '.avif';
+    $resultManifestPath = $workDirectory . '/converted-files.json';
+    try {
+        // Загружается копия из соседней с внешней джобой tasks/, а не файл из корня Pipeliner.
+        $task = require $externalTaskPath;
+        $result = $task(
+            $createContext('avif-test-first'),
+            ['files' => $sourceManifestPath, 'timeout_seconds' => 240],
+        );
+        assert($result['manifest_path'] === $resultManifestPath);
+        assert($result['source_count'] === 1);
+        assert($result['converted_count'] === 1);
+        assert($result['skipped_existing_count'] === 0);
+        assert($result['timeout_seconds'] === 240);
+        assert(is_file($outputPath));
+        $imageInfo = getimagesize($outputPath);
+        assert(is_array($imageInfo));
+        assert(($imageInfo['mime'] ?? null) === 'image/avif');
+
+        $manifest = json_decode((string) file_get_contents($resultManifestPath), true, 512, JSON_THROW_ON_ERROR);
+        assert($manifest['converted_count'] === 1);
+        assert($manifest['skipped_existing_count'] === 0);
+        assert($manifest['files'][0]['status'] === 'converted');
+        assert($manifest['files'][0]['source_path'] === realpath($sourcePath));
+        assert($manifest['files'][0]['output_path'] === realpath($outputPath));
+        assert($manifest['files'][0]['output_bytes'] === filesize($outputPath));
+
+        $existingHash = hash_file('sha256', $outputPath);
+        assert($existingHash !== false);
+        $secondResult = $task(
+            $createContext('avif-test-second'),
+            ['files' => [$sourcePath], 'timeout_seconds' => 240],
+        );
+        assert($secondResult['converted_count'] === 0);
+        assert($secondResult['skipped_existing_count'] === 1);
+        assert(hash_file('sha256', $outputPath) === $existingHash);
+
+        $secondManifest = json_decode(
+            (string) file_get_contents($resultManifestPath),
+            true,
+            512,
+            JSON_THROW_ON_ERROR,
+        );
+        assert($secondManifest['files'][0]['status'] === 'skipped_existing');
+        assert($secondManifest['files'][0]['output_path'] === realpath($outputPath));
+    } finally {
+        foreach ($redisClients as $redis) { $redis->close(); }
+        foreach ($peerSockets as $socket) {
+            if (is_resource($socket)) { fclose($socket); }
+        }
+        foreach ([$resultManifestPath, $sourceManifestPath, $outputPath, $sourcePath, $externalTaskPath] as $path) {
+            if (is_file($path)) { unlink($path); }
+        }
+        foreach ([$sourceDirectory, $workDirectory, $externalTasksDirectory, $externalJobDirectory, $temporaryRoot] as $directory) {
+            if (is_dir($directory)) { rmdir($directory); }
+        }
+    }
 });
 
 $failures = 0;

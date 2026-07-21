@@ -83,6 +83,8 @@ php -r 'exit(function_exists("proc_open") ? 0 : 1);' \
     || fail "В PHP ${PHP_VERSION} недоступна функция proc_open(), необходимая для запуска тасков."
 php -r 'exit(extension_loaded("zlib") ? 0 : 1);' \
     || fail "В PHP ${PHP_VERSION} недоступно ext-zlib, необходимое для распаковки gzip-ответов sitemap."
+php -r 'exit(extension_loaded("gd") && function_exists("imageavif") ? 0 : 1);' \
+    || fail "В PHP ${PHP_VERSION} недоступно ext-gd с поддержкой AVIF. Установите php-gd с поддержкой imageavif()."
 log "PHP ${PHP_VERSION}: ${PHP_BINARY}"
 
 require_command redis-server 'redis-server'
@@ -152,9 +154,18 @@ fi
 [[ -f "$INSTALL_DIR/bin/pipeliner.php" ]] || fail "В каталоге установки отсутствует bin/pipeliner.php."
 
 log "Настройка владельцев и прав"
-chown -R root:"$SERVICE_GROUP" "$INSTALL_DIR"
-find "$INSTALL_DIR" -type d -exec chmod 0750 {} +
-find "$INSTALL_DIR" -type f -exec chmod 0640 {} +
+# var/ сохраняется между установками. Нельзя рекурсивно делать его содержимое
+# собственностью root: worker должен сохранить доступ к старым логам, временным
+# файлам и каталогам запусков, которые могут ожидать retry или cleanup.
+find "$INSTALL_DIR" \
+    -path "$INSTALL_DIR/var" -prune -o \
+    -exec chown -h root:"$SERVICE_GROUP" {} +
+find "$INSTALL_DIR" \
+    -path "$INSTALL_DIR/var" -prune -o \
+    -type d -exec chmod 0750 {} +
+find "$INSTALL_DIR" \
+    -path "$INSTALL_DIR/var" -prune -o \
+    -type f -exec chmod 0640 {} +
 chmod 0750 "$INSTALL_DIR/install.sh" "$INSTALL_DIR/bin/pipeliner.php"
 if [[ -d "$INSTALL_DIR/jobs" ]]; then
     find "$INSTALL_DIR/jobs" -type f -name '*.job.php' -exec chmod 0750 {} +
@@ -162,10 +173,15 @@ fi
 install -d -o "$SERVICE_USER" -g "$SERVICE_GROUP" -m 0770 "$INSTALL_DIR/var"
 install -d -o "$SERVICE_USER" -g "$SERVICE_GROUP" -m 0770 "$INSTALL_DIR/var/runs"
 
-log "Проверка PHP-файлов запуска"
-php -l "$INSTALL_DIR/bootstrap.php" >/dev/null
-php -l "$INSTALL_DIR/bin/pipeliner.php" >/dev/null
-php -l "$INSTALL_DIR/bin/task-process.php" >/dev/null
+log "Проверка синтаксиса всех PHP-файлов проекта"
+# Проверяются в том числе job- и task-файлы. Runtime-каталог исключён: он сохраняется
+# между установками и может содержать временные данные уже запущенных ранее джоб.
+while IFS= read -r -d '' php_file; do
+    php -l "$php_file" >/dev/null \
+        || fail "Ошибка синтаксиса PHP-файла: ${php_file}"
+done < <(find "$INSTALL_DIR" \
+    -path "$INSTALL_DIR/var" -prune -o \
+    -type f -name '*.php' -print0)
 
 install -d -o root -g "$SERVICE_GROUP" -m 0750 "$ENV_DIR"
 if [[ ! -e "$ENV_FILE" ]]; then

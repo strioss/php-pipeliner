@@ -1,6 +1,6 @@
 # Контекст проекта php-pipeliner
 
-Последнее обновление: 2026-07-18.
+Последнее обновление: 2026-07-21.
 
 Этот файл хранит контекст принятых решений и предназначен для быстрого продолжения разработки после длительного перерыва. Пользовательская документация находится в `README.md`; здесь важнее причины решений, инварианты и незавершённые вопросы.
 
@@ -198,9 +198,9 @@ $context->progress(50, 'Обработана половина');
 
 ## Установка
 
-Корневой Bash-скрипт `install.sh` автоматизирует установку на Ubuntu/Debian с systemd. Он требует `root`, проверяет PHP >= 8.3, `proc_open()`, Redis и cron, копирует проект в `/opt/php-pipeliner`, создаёт пользователя/группу, закрытый `worker.env`, runtime-права, systemd unit и cron cleanup. Доступ к Redis проверяется командой `pipeliner.php ping` от имени сервисного пользователя с загруженным environment-файлом.
+Корневой Bash-скрипт `install.sh` автоматизирует установку на Ubuntu/Debian с systemd. Он требует `root`, проверяет PHP >= 8.3, `proc_open()`, ext-zlib, ext-gd с `imageavif()`, Redis и cron, копирует проект в `/opt/php-pipeliner`, создаёт пользователя/группу, закрытый `worker.env`, runtime-права, systemd unit и cron cleanup. Доступ к Redis проверяется командой `pipeliner.php ping` от имени сервисного пользователя с загруженным environment-файлом.
 
-Повторный запуск сохраняет существующий `worker.env`. При активном `php-pipeliner.service` установка останавливается до любых изменений, чтобы не прерывать долгую джобу. Пути и сервисная учётная запись переопределяются через `PIPELINER_INSTALL_DIR`, `PIPELINER_SERVICE_USER`, `PIPELINER_SERVICE_GROUP` и `PIPELINER_ENV_DIR`.
+Повторный запуск сохраняет существующий `worker.env`. Каталог `var/` исключён из рекурсивной смены владельцев и режимов, поэтому сохранённые runtime-каталоги не становятся собственностью root и остаются доступны worker для retry и cleanup. При активном `php-pipeliner.service` установка останавливается до любых изменений, чтобы не прерывать долгую джобу. Пути и сервисная учётная запись переопределяются через `PIPELINER_INSTALL_DIR`, `PIPELINER_SERVICE_USER`, `PIPELINER_SERVICE_GROUP` и `PIPELINER_ENV_DIR`.
 
 Таскам отдельно нужны права на файлы, БД и внешние сервисы, с которыми они работают. Для Redis Unix socket пользователь PHP должен иметь доступ к файлу сокета и его родительским директориям.
 
@@ -209,6 +209,12 @@ $context->progress(50, 'Обработана половина');
 `jobs/update_cache_all.job.php` начинается с обзорного комментария: сначала перечислены все зависимые таски, затем назначение, порядок, зависимости и поведение при ошибке. Сейчас джоба содержит `touch_sitemap.task`, затем `get_sitemap.task`, затем `count_words.task`.
 
 `touch_sitemap.task` выполняет GET по настроенному в job-файле HTTP(S) URL, следует redirect-ответам и принимает только итоговый HTTP 200. Обе HTTP-таски принимают `accept_encoding`: пустое значение, `identity` или `gzip`. Затем `get_sitemap.task` получает `touch-sitemap.url`, запрашивает gzip, через ext-zlib потоково распаковывает тело с лимитом распакованного размера во временный файл запуска и возвращает `path`, `filename`, размер и SHA-256. `count_words.task` получает `sitemap-file.path`, считает последовательности Unicode-букв, цифр и `_`, атомарно записывает результат в отдельный JSON-файл и возвращает его `path` через результат `word-count-file`. Сетевой сбой, не-200, неизвестный Content-Encoding, превышение лимита или ошибка файла приводит к исключению: `task-process.php` пишет причину в stderr-лог, а worker переводит джобу в `blocked`. Частичный файл удаляется.
+
+## Джоба поиска и AVIF-конвертации
+
+`jobs/find_files.job.php` содержит `find_files.task`, затем `convert_files_to_avif.task`. Первый таск принимает `path` и `extension`, рекурсивно обходит каталог без следования по символическим ссылкам и атомарно записывает отсортированный список абсолютных путей в `found-files.json` рабочей директории запуска. Большой список не сохраняется целиком в Redis; следующему шагу передаётся `found-files.manifest_path`.
+
+`convert_files_to_avif.task` принимает список напрямую либо путь к манифесту, а также отдельный `timeout_seconds` на каждый файл; в джобе задано 240 секунд. Тот же task-файл запускается через `__FILE__` в режиме `--convert-one` отдельным дочерним PHP-процессом, поэтому таска не зависит от cwd, корневого `bin/` или расположения самой джобы, а зависший encoder можно остановить по тайм-ауту. Требуется ext-gd с `imageavif()`. К полному имени исходника добавляется `.avif` (`photo.jpg.avif`); публикация не заменяет существующий путь. Существующий результат получает статус `skipped_existing`, а сводка записывается в `converted-files.json`. Ошибка или тайм-аут переводит запуск в `blocked`.
 
 ## Текущее дерево проекта
 
@@ -221,9 +227,12 @@ bin/
 config/
     pipeliner.php
 jobs/
+    find_files.job.php
     getsite.job.php
     update_cache_all.job.php
     tasks/
+        find_files.task.php
+        convert_files_to_avif.task.php
         getsite.task.php
         analyze-file.task.php
         touch_sitemap.task.php
