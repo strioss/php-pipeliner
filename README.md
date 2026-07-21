@@ -1204,6 +1204,31 @@ cd /opt/php-pipeliner
 
 Справочные материалы: [пакет PHP CLI в Ubuntu 24.04](https://packages.ubuntu.com/noble/php-cli), [установка Redis на Ubuntu/Debian](https://redis.io/docs/latest/operate/oss_and_stack/install/archive/install-redis/install-redis-on-linux/), [управление systemd unit-файлами в Ubuntu](https://documentation.ubuntu.com/server/explanation/software/changing-package-files/), [journalctl](https://www.freedesktop.org/software/systemd/man/latest/journalctl.html).
 
+## Удаление из системы
+
+Установленная копия содержит `uninstall.sh`. Запускать его можно из любой директории:
+
+```bash
+sudo /opt/php-pipeliner/uninstall.sh
+```
+
+Перед фактическим удалением план можно проверить без изменений системы:
+
+```bash
+sudo /opt/php-pipeliner/uninstall.sh --dry-run
+```
+
+По умолчанию скрипт сначала удаляет cron-запись, затем останавливает и отключает `php-pipeliner.service`, завершает оставшиеся вручную запущенные worker, cleanup, task и их дочерние процессы, удаляет Redis-ключи текущего Pipeliner prefix/database, systemd unit, каталог установки вместе с runtime и логами, `worker.env`, а также созданные установщиком сервисного пользователя и группу. Каталог удаляется только при наличии installation marker или сигнатуры проекта; опасные системные корни запрещены даже с `--force`.
+
+Полезные опции:
+
+- `--keep-redis` — сохранить очередь и остальные Redis-данные Pipeliner;
+- `--keep-service-account` — сохранить сервисного пользователя и группу;
+- `--remove-service-account` — удалить указанную учётную запись даже при отсутствии marker о её создании;
+- `--force` — разрешить удаление нестандартного каталога установки без marker/сигнатуры проекта.
+
+Redis server и системные пакеты (`php`, `redis`, `libavif-bin` и другие) намеренно не останавливаются и не удаляются: они могут использоваться другими приложениями. Если Redis недоступен, удаление по умолчанию прекращается до удаления файлов; для осознанного сохранения данных следует повторить запуск с `--keep-redis`.
+
 ## Тесты
 
 ```bash

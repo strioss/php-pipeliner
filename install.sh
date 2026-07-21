@@ -15,6 +15,7 @@ SERVICE_FILE="/etc/systemd/system/php-pipeliner.service"
 CRON_FILE="/etc/cron.d/php-pipeliner-cleanup"
 SERVICE_NAME="php-pipeliner.service"
 REDIS_SERVICE_NAME="redis-server.service"
+INSTALL_MARKER="${INSTALL_DIR}/.php-pipeliner-installation"
 
 # Печатает информационное сообщение установщика.
 log() {
@@ -117,9 +118,12 @@ systemctl enable --now "${REDIS_SERVICE_NAME}"
 systemctl is-active --quiet "${REDIS_SERVICE_NAME}" \
     || fail "Сервис ${REDIS_SERVICE_NAME} установлен, но не запустился."
 
+SERVICE_GROUP_CREATED=0
+SERVICE_USER_CREATED=0
 if ! getent group "$SERVICE_GROUP" >/dev/null; then
     log "Создание системной группы ${SERVICE_GROUP}"
     groupadd --system "$SERVICE_GROUP"
+    SERVICE_GROUP_CREATED=1
 fi
 
 if ! getent passwd "$SERVICE_USER" >/dev/null; then
@@ -130,6 +134,7 @@ if ! getent passwd "$SERVICE_USER" >/dev/null; then
         --home-dir "$INSTALL_DIR" \
         --shell /usr/sbin/nologin \
         "$SERVICE_USER"
+    SERVICE_USER_CREATED=1
 fi
 
 if [[ -e "$INSTALL_DIR" && ! -d "$INSTALL_DIR" ]]; then
@@ -151,6 +156,19 @@ fi
 
 [[ -f "$INSTALL_DIR/bootstrap.php" ]] || fail "В каталоге установки отсутствует bootstrap.php."
 [[ -f "$INSTALL_DIR/bin/pipeliner.php" ]] || fail "В каталоге установки отсутствует bin/pipeliner.php."
+[[ -f "$INSTALL_DIR/uninstall.sh" ]] || fail "В каталоге установки отсутствует uninstall.sh."
+
+# Marker не перезаписывается при обновлении: он хранит, были ли пользователь и группа
+# созданы именно первой установкой Pipeliner или существовали в системе заранее.
+if [[ ! -f "$INSTALL_MARKER" ]]; then
+    cat >"$INSTALL_MARKER" <<EOF
+FORMAT=1
+SERVICE_USER=${SERVICE_USER}
+SERVICE_GROUP=${SERVICE_GROUP}
+SERVICE_USER_CREATED=${SERVICE_USER_CREATED}
+SERVICE_GROUP_CREATED=${SERVICE_GROUP_CREATED}
+EOF
+fi
 
 log "Настройка владельцев и прав"
 # var/ сохраняется между установками. Нельзя рекурсивно делать его содержимое
@@ -165,7 +183,7 @@ find "$INSTALL_DIR" \
 find "$INSTALL_DIR" \
     -path "$INSTALL_DIR/var" -prune -o \
     -type f -exec chmod 0640 {} +
-chmod 0750 "$INSTALL_DIR/install.sh" "$INSTALL_DIR/bin/pipeliner.php"
+chmod 0750 "$INSTALL_DIR/install.sh" "$INSTALL_DIR/uninstall.sh" "$INSTALL_DIR/bin/pipeliner.php"
 if [[ -d "$INSTALL_DIR/jobs" ]]; then
     find "$INSTALL_DIR/jobs" -type f -name '*.job.php' -exec chmod 0750 {} +
 fi
@@ -181,6 +199,9 @@ while IFS= read -r -d '' php_file; do
 done < <(find "$INSTALL_DIR" \
     -path "$INSTALL_DIR/var" -prune -o \
     -type f -name '*.php' -print0)
+
+log "Проверка синтаксиса shell-скриптов"
+bash -n "$INSTALL_DIR/install.sh" "$INSTALL_DIR/uninstall.sh"
 
 install -d -o root -g "$SERVICE_GROUP" -m 0750 "$ENV_DIR"
 if [[ ! -e "$ENV_FILE" ]]; then
